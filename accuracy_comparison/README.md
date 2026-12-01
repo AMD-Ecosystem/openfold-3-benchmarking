@@ -23,6 +23,7 @@ through Slurm, optionally split across GPUs) and the statistical comparison.
 - `of3_accuracy_comparison.py` - the tool.
 - `configs/baseline.yml`, `configs/candidate.yml` - config templates for the two code versions (edit `candidate.yml`).
 - `configs/sensitivity/` - configs that reduce accuracy by graded amounts, for testing the comparison itself (see sensitivity testing).
+- `configs/harmless/` - harmless changes that only reorder arithmetic, for calibration (see calibration).
 - `calibration/FB-mini.yml`, `calibration/FoldBench-no-ligand.yml` - frozen thresholds and margins (see calibration).
 - `tests/` - tests of the statistics and job splitting on synthetic data (`pytest tests/` or `python3 tests/test_statistics.py`).
 - `setup_ost_env.sh` - optional: creates an OpenStructure (`ost`) conda env from bioconda, as an alternative to building OST from source (see the main README).
@@ -299,6 +300,28 @@ pythonpath: /path/to/openfold-3-checkout-with-swiglu-in-bf16
 Turning the Triton triangle kernels off (`use_triton_triangle_kernels: false`
 in `runner_overrides`) is also harmless, but roughly doubles inference time,
 so it is not a good routine calibration run.
+
+When the candidate is a kernel compared against the eager code, turning
+kernels off is the change under test, so it can't also calibrate it. Two
+harmless changes in `configs/harmless/` only change the order of arithmetic,
+with no code change:
+
+- `hipblaslt.yml` (AMD) - fp32 GEMMs through hipBLASLt instead of rocBLAS
+  (`ROCBLAS_USE_HIPBLASLT=1`; `run_openfold` selects rocBLAS, which then
+  dispatches to hipBLASLt). The GEMMs stay at full fp32 precision with
+  `run_openfold`'s default matmul precision "high" as well as with "highest"
+  on gfx950. On NVIDIA, `TORCH_BLAS_PREFER_CUBLASLT=1` is the analogous
+  setting (not tested).
+- `chunk16.yml` - a fixed chunk size of 16 instead of the tuned one. This
+  changes outputs on MI355X (gfx950) but was bitwise identical on gfx1151, so
+  check that it changes anything on other GPUs first.
+
+Set their `git_ref` to the baseline's. Lightning's `deterministic` flag
+(`pl_trainer_args.deterministic: true`) is not useful here: it gives
+byte-identical outputs. Calibrate at the fp32 matmul precision the candidates
+will run with: `run_openfold predict`'s default "high". A calibration with
+`hipblaslt.yml` at "high" applies to gfx950 only: on gfx942, "high" may use
+reduced precision in hipBLASLt (not measured).
 
 ```bash
 python3 of3_accuracy_comparison.py run --baseline configs/baseline.yml --candidate configs/harmless_bf16.yml \
