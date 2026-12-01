@@ -62,6 +62,10 @@ Config file (YAML), one per code version:
   checkpoint: /path/to/ckpt.pt     # optional, overrides --checkpoint
   env: {SOME_VAR: "1"}             # optional extra environment variables
   runner_overrides: {...}          # optional, deep-merged into the bundle runner
+  extra_checkouts:                 # optional, other code put on PYTHONPATH after OF3
+    - package: some_kernels        # import name, recorded in provenance.txt
+      repo: /path/to/clone         # checked out at git_ref under <out-dir>/checkouts/,
+      git_ref: abc1234             # or instead: path: /path/to/checkout
 
 --baseline is the reference code version; each --candidate (repeatable) is compared to it.
 --reference-collated additionally compares every config against a published
@@ -274,33 +278,100 @@ def is_local_commit_id(repo: Path, ref: str) -> bool:
     return r.returncode == 0 and r.stdout.strip().startswith(ref.lower())
 
 
-def prepare_checkout(cfg: dict, args) -> None:
-    """For configs with git_ref: create a worktree of --of3-repo at that ref."""
-    ref = cfg.get("git_ref")
-    if not ref:
-        return
-    if cfg.get("pythonpath"):
-        raise SystemExit(f"Config '{cfg['name']}': use either git_ref or pythonpath, not both.")
-    if not args.of3_repo:
-        raise SystemExit(f"Config '{cfg['name']}' has git_ref; pass --of3-repo (an OpenFold3 git clone).")
-    repo = Path(args.of3_repo).resolve()
-    dest = (args.out_dir / "checkouts" / cfg["name"]).resolve()
+def git_worktree(repo: Path, ref: str, dest: Path) -> str:
+    """Check out ref of repo as a detached worktree at dest; returns the commit."""
     # A ref other than a commit ID the clone already has (e.g. origin/<branch>) may
     # be stale, so a failed fetch is an error rather than a silent use of the old ref.
     if not is_local_commit_id(repo, ref):
         if subprocess.run(["git", "-C", str(repo), "fetch", "--quiet", "--all"]).returncode:
-            raise SystemExit(f"Config '{cfg['name']}': 'git fetch --all' failed in {repo}, so '{ref}' may be "
-                             "out of date. Fix the remotes, or use a commit ID the clone already has.")
+            raise SystemExit(f"'git fetch --all' failed in {repo}, so '{ref}' may be out of date. "
+                             "Fix the remotes, or use a commit ID the clone already has.")
     if dest.exists():
         subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", "--detach", ref], check=True)
     else:
         dest.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "-C", str(repo), "worktree", "add", "--quiet", "--detach", str(dest), ref], check=True)
-    commit = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
-                            capture_output=True, text=True, check=True).stdout.strip()
-    cfg["pythonpath"] = str(dest)
-    cfg["resolved_commit"] = commit
-    print(f"[checkout] config '{cfg['name']}': {ref} -> {commit[:12]} at {dest}")
+    return subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def prepare_checkout(cfg: dict, args) -> None:
+    """
+    For configs with git_ref: create a worktree of --of3-repo at that ref. Same for
+    each extra_checkouts entry with repo and git_ref (instead of an existing path).
+    """
+    ref = cfg.get("git_ref")
+    if ref:
+        if cfg.get("pythonpath"):
+            raise SystemExit(f"Config '{cfg['name']}': use either git_ref or pythonpath, not both.")
+        if not args.of3_repo:
+            raise SystemExit(f"Config '{cfg['name']}' has git_ref; pass --of3-repo (an OpenFold3 git clone).")
+        dest = (args.out_dir / "checkouts" / cfg["name"]).resolve()
+        commit = git_worktree(Path(args.of3_repo).resolve(), ref, dest)
+        cfg["pythonpath"] = str(dest)
+        cfg["resolved_commit"] = commit
+        print(f"[checkout] config '{cfg['name']}': {ref} -> {commit[:12]} at {dest}")
+    for extra in cfg.get("extra_checkouts") or []:
+        if not extra.get("package"):
+            raise SystemExit(f"Config '{cfg['name']}': each extra_checkouts entry needs 'package'.")
+        if bool(extra.get("path")) == bool(extra.get("git_ref")):
+            raise SystemExit(f"Config '{cfg['name']}', extra checkout '{extra['package']}': "
+                             "give either path or repo + git_ref.")
+        if extra.get("git_ref"):
+            if not extra.get("repo"):
+                raise SystemExit(f"Config '{cfg['name']}', extra checkout '{extra['package']}': "
+                                 "git_ref needs repo (a git clone).")
+            dest = (args.out_dir / "checkouts" / f"{cfg['name']}.{extra['package']}").resolve()
+            extra["resolved_commit"] = git_worktree(Path(extra["repo"]).resolve(), extra["git_ref"], dest)
+            extra["path"] = str(dest)
+            print(f"[checkout] config '{cfg['name']}', {extra['package']}: {extra['git_ref']} -> "
+                  f"{extra['resolved_commit'][:12]} at {dest}")
+
+
+PROVENANCE_ENV = ["PYTHONPATH", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"]
+
+_VERSIONS_PY = """\
+import platform, torch
+print("PYTHON", platform.python_version())
+print("TORCH", torch.__version__, "hip", torch.version.hip, "cuda", torch.version.cuda)
+try:
+    import triton
+    print("TRITON", triton.__version__)
+except ImportError:
+    print("TRITON none")
+print("GPU", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none")
+"""
+
+
+def package_provenance(pkg: str, work: Path) -> str:
+    """
+    Shell commands printing where `pkg` is imported from, the git commit of that
+    checkout and its changed and untracked files, and writing its full uncommitted
+    diff to work/provenance.diff (openfold3) or work/provenance.<pkg>.diff. Exits
+    nonzero if the package can't be imported.
+    """
+    label = "OF3" if pkg == "openfold3" else pkg
+    diff = work / ("provenance.diff" if pkg == "openfold3" else f"provenance.{pkg}.diff")
+    return (f"d=$(python3 -c 'import {pkg}, os; print(os.path.dirname({pkg}.__file__))') || exit 1; "
+            f"echo {label}_IMPORTED_FROM $d; "
+            f"(cd \"$d\" || exit; echo {label}_COMMIT $(git rev-parse HEAD 2>/dev/null || echo unknown); "
+            f"git status --porcelain 2>/dev/null | sed 's/^/{label}_DIRTY /'; "
+            f"git diff HEAD 2>/dev/null > {diff})")
+
+
+def provenance_lines(packages: list[str], env: dict, work: Path) -> str:
+    """
+    Shell commands recording each package's checkout (see package_provenance),
+    then the config's env variables plus PROVENANCE_ENV as seen by the job, and
+    the Python/torch/Triton versions and GPU. Exits nonzero if a package can't be
+    imported.
+    """
+    # Explicit exits rather than set -e, which bash ignores where the caller tests the status.
+    cmds = ["echo HOST $(hostname)", *(package_provenance(pkg, work) for pkg in packages)]
+    for key in dict.fromkeys([*env, *PROVENANCE_ENV]):
+        cmds.append(f"printf 'ENV %s=%s\\n' {key} \"${{{key}-<unset>}}\"")
+    cmds.append(f"python3 -c {shlex.quote(_VERSIONS_PY)} || exit 1")
+    return "; ".join(cmds)
 
 
 RUN_SETTINGS = "run_settings.yaml"
@@ -387,8 +458,11 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
     ckpt = cfg.get("checkpoint") or args.checkpoint
     env = cfg.get("conda_env") or args.of3_env
     exports = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in (cfg.get("env") or {}).items())
-    if cfg.get("pythonpath"):
-        exports += f"export PYTHONPATH={shlex.quote(cfg['pythonpath'])}${{PYTHONPATH:+:$PYTHONPATH}}\n"
+    extras = cfg.get("extra_checkouts") or []
+    # Last export ends up first on PYTHONPATH: the OF3 checkout, then extra checkouts in order.
+    for path in [x["path"] for x in reversed(extras)] + ([cfg["pythonpath"]] if cfg.get("pythonpath") else []):
+        exports += f"export PYTHONPATH={shlex.quote(path)}${{PYTHONPATH:+:$PYTHONPATH}}\n"
+    packages = ["openfold3", *(x["package"] for x in extras)]
 
     all_queries = {cat: json.loads(Path(p).read_text())["queries"] for cat, p in resolved["queries"].items()}
     n_shards = max(1, args.shards)
@@ -473,15 +547,11 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
             f"conda activate {env}",
             exports,
             "ulimit -c 0   # no core dumps (a crashing run writes several GB each)",
-            "# Record exactly which OpenFold3 code this config imports: commit, changed and",
-            "# untracked files, and the full uncommitted diff (provenance.diff).",
-            f"python3 -c 'import openfold3, os; print(\"OF3_IMPORTED_FROM\", os.path.dirname(openfold3.__file__))' "
-            f"| tee {work}/provenance.txt",
-            f"(cd \"$(python3 -c 'import openfold3, os; print(os.path.dirname(openfold3.__file__))')\" || exit; "
-            f"echo OF3_COMMIT $(git rev-parse HEAD 2>/dev/null || echo unknown); "
-            f"git status --porcelain 2>/dev/null | sed 's/^/OF3_DIRTY /'; "
-            f"git diff HEAD 2>/dev/null > {work}/provenance.diff) | tee -a {work}/provenance.txt",
-            *([f"cp {work}/provenance.txt {work}/provenance.diff {config_dir}/"] if sharded else []),
+            "# Record exactly which code and environment this config runs with.",
+            f"( {provenance_lines(packages, cfg.get('env') or {}, work)} ) > {work}/provenance.txt "
+            f"|| {{ cat {work}/provenance.txt; exit 1; }}",
+            f"cat {work}/provenance.txt",
+            *([f"cp {work}/provenance.txt {work}/provenance*.diff {config_dir}/"] if sharded else []),
             f"rm -f {work}/unpredicted.txt {work}/DONE   # rewritten below",
             'FAILED=""',
             *predict_lines,

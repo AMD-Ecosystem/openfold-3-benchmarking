@@ -128,12 +128,24 @@ checkpoint: /path/to/other.pt     # override --checkpoint
 env: {SOME_VAR: "1"}              # extra environment variables
 seeds: 5,6,7,8,9                  # override --seeds (rarely needed; compare configs on the same seeds)
 runner_overrides: {...}           # merged into the bundle's runner.yaml
+extra_checkouts:                  # other packages to run from source, e.g. a kernel library
+  - package: some_kernels         # import name
+    repo: /path/to/clone          # checked out at git_ref under --out-dir/checkouts/
+    git_ref: abc1234
+  - package: other_pkg
+    path: /path/to/checkout       # or an existing checkout
 ```
 
-Each job records which `openfold3` package it imported, its commit, and its
-changed and untracked files in `configs/<name>/provenance.txt`, and the full
-uncommitted diff in `configs/<name>/provenance.diff`. Check them if results look
-surprising.
+Extra checkouts go on `PYTHONPATH` after the OpenFold3 checkout, in the order
+listed. They must not need building (pure Python or JIT-compiled kernels).
+
+Each job records in `configs/<name>/provenance.txt` which `openfold3` package it
+imported, its commit, and its changed and untracked files; the same for each
+extra checkout's package; the values of the config's `env` variables,
+`PYTHONPATH` and the GPU visibility variables; and the Python, PyTorch and
+Triton versions and the GPU. The full uncommitted diff of each checkout is in
+`configs/<name>/provenance.diff` (`provenance.<package>.diff` for extra
+checkouts). Check them if results look surprising.
 
 ## Output
 

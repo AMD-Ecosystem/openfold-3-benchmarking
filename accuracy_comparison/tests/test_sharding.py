@@ -187,7 +187,6 @@ def test_job_script_is_valid_bash():
 
 
 def test_provenance_records_the_full_uncommitted_diff():
-    import argparse
     import subprocess
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -205,22 +204,10 @@ def test_provenance_records_the_full_uncommitted_diff():
             (repo / "openfold3" / f"m{i}.py").write_text("x = 1\n")
         (repo / "openfold3" / "new.py").write_text("")
 
-        resolved = fake_resolved(tmp, {"monomer_rna": 1})
-        resolved["runner"] = {"experiment_settings": {}}
-        args = argparse.Namespace(seed_list=[0], samples=1, checkpoint="/ckpt.pt", of3_env="of3",
-                                  shards=1, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
-                                  conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
-                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None)
-        config_dir = tmp / "configs" / "cand"
-        text = acc.write_config_jobs({"name": "cand"}, resolved, args, config_dir)["cand"].read_text()
-        lines = text.splitlines()
-        start = next(i for i, line in enumerate(lines) if line.startswith("python3 -c 'import openfold3"))
-        end = next(i for i, line in enumerate(lines) if "provenance.diff) | tee" in line)
-        subprocess.run(["bash", "-c", "\n".join(lines[start:end + 1])], check=True, capture_output=True,
-                       env={**os.environ, "PYTHONPATH": str(repo)})
-        provenance = (config_dir / "provenance.txt").read_text()
-        assert provenance.count("OF3_DIRTY  M ") == n_files and "OF3_DIRTY ?? openfold3/new.py" in provenance
-        assert (config_dir / "provenance.diff").read_text().count("+x = 1") == n_files
+        out = subprocess.run(["bash", "-c", acc.package_provenance("openfold3", tmp)], check=True,
+                             capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(repo)}).stdout
+        assert out.count("OF3_DIRTY  M ") == n_files and "OF3_DIRTY ?? openfold3/new.py" in out
+        assert (tmp / "provenance.diff").read_text().count("+x = 1") == n_files
 
 
 def test_failed_fetch_stops_a_branch_checkout():
@@ -248,6 +235,54 @@ def test_failed_fetch_stops_a_branch_checkout():
         cfg = {"name": "sha", "git_ref": commit[:12]}            # present locally: no fetch needed
         acc.prepare_checkout(cfg, args)
         assert cfg["resolved_commit"] == commit
+
+
+def test_extra_checkouts_go_on_pythonpath_and_into_provenance():
+    import argparse
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        repo = tmp / "kernels"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        (repo / "kern").mkdir()
+        (repo / "kern" / "__init__.py").write_text("")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "x"], check=True)
+        commit = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+        cfg = {"name": "cand", "pythonpath": "/of3", "env": {"MY_VAR": "1"},
+               "extra_checkouts": [{"package": "kern", "repo": str(repo), "git_ref": commit},
+                                   {"package": "other", "path": "/other"}]}
+        resolved = fake_resolved(tmp, {"monomer_rna": 2})
+        resolved["runner"] = {"experiment_settings": {}}
+        args = argparse.Namespace(seed_list=[0], samples=1, checkpoint="/ckpt.pt", of3_env="of3",
+                                  shards=1, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
+                                  conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
+                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None,
+                                  of3_repo=None, out_dir=tmp / "out")
+        acc.prepare_checkout(cfg, args)
+        kern_path = cfg["extra_checkouts"][0]["path"]
+        assert (Path(kern_path) / "kern" / "__init__.py").exists()
+        assert cfg["extra_checkouts"][0]["resolved_commit"] == commit
+
+        script = acc.write_config_jobs(cfg, resolved, args, tmp / "configs" / "cand")["cand"]
+        text = script.read_text()
+        exports = [line for line in text.splitlines() if line.startswith("export PYTHONPATH=")]
+        # Each export prepends, so the final order is /of3, the kern checkout, /other.
+        assert [e.split("=", 1)[1].split("$")[0] for e in exports] == ["/other", kern_path, "/of3"]
+        provenance = text.split("Record exactly")[1].split("provenance.txt ")[0]
+        assert all(s in provenance for s in ("OF3_COMMIT", "kern_IMPORTED_FROM", "other_IMPORTED_FROM", "MY_VAR",
+                                             "provenance.kern.diff"))
+        assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
+
+        bad = {"name": "bad", "extra_checkouts": [{"package": "kern", "path": "/p", "git_ref": "x"}]}
+        try:
+            acc.prepare_checkout(bad, args)
+            raise AssertionError("path together with git_ref must be rejected")
+        except SystemExit:
+            pass
 
 
 if __name__ == "__main__":
