@@ -2246,8 +2246,9 @@ def main() -> int:
     r = sub.add_parser("run", help="Resolve bundle, run every config, score, compare.")
     common(r)
     r.add_argument("--baseline", required=True, help="Config YAML for the baseline (the reference code).")
-    r.add_argument("--candidate", action="append", required=True,
-                   help="Config YAML for a candidate (the code with your change); repeat to compare several.")
+    r.add_argument("--candidate", action="append", default=[],
+                   help="Config YAML for a candidate (the code with your change); repeat to compare several. "
+                        "Required unless --no-analysis (which can run the baseline config alone).")
     r.add_argument("--out-dir", required=True, type=Path)
     r.add_argument("--targets", default="all", help="'all', or comma-separated query names and/or categories.")
     r.add_argument("--per-category", type=int, default=None,
@@ -2334,6 +2335,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.cmd == "run":
         args.configs = [args.baseline, *args.candidate]  # baseline first; used throughout
+        if not args.candidate and not args.no_analysis:
+            ap.error("run needs at least one --candidate (unless --no-analysis)")
 
     if args.cmd == "score":
         return score_config(args)
