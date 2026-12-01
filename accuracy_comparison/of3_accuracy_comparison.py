@@ -74,6 +74,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -646,7 +647,10 @@ def load_collated(path: Path, category: str):
         # collate_ppi.py writes a row without an interface for a structure in which no
         # interface could be mapped; it has no interface metrics.
         d = d[d["ref_interface"].notna()].copy()
-        d["unit"] = d["target"] + ":" + d["ref_interface"].astype(str)
+        if CATEGORY_SCORER.get(category) == OST_PL:
+            d["unit"] = d["target"] + ":" + d["ref_interface"].astype(str)
+        else:
+            d["unit"] = [interface_unit(t, *split_chain_pair(ref)) for t, ref in zip(d["target"], d["ref_interface"])]
     else:
         d["unit"] = d["target"]
         d = d.drop_duplicates(subset=["target", "seed", "sample"])
@@ -1027,8 +1031,8 @@ def load_calibration(path: str | None) -> dict:
 def bundle_interfaces(bundle: Path) -> dict[str, set[str]]:
     """
     Interfaces of interest per category from the bundle's metadata.csv, as units
-    ("<QUERY>:<chains>"). Chain pairs are sorted (matching collate_ppi/collate_DockQ);
-    for protein-ligand the unit is the ligand chain (matching collate_pli).
+    (see interface_unit, which load_collated uses too); for protein-ligand the
+    unit is the ligand chain (matching collate_pli).
     """
     import pandas as pd
     path = bundle / "metadata.csv"
@@ -1041,9 +1045,44 @@ def bundle_interfaces(bundle: Path) -> dict[str, set[str]]:
         c1, c2 = r.get("interface_chain_1", ""), r.get("interface_chain_2", "")
         if not c1 or not c2:
             continue
-        key = c2 if CATEGORY_SCORER.get(cat) == OST_PL else "".join(sorted([c1, c2]))
-        out.setdefault(cat, set()).add(f"{q}:{key}")
+        out.setdefault(cat, set()).add(f"{q}:{c2}" if CATEGORY_SCORER.get(cat) == OST_PL
+                                       else interface_unit(q, c1, c2))
     return out
+
+
+# A reference chain ID as the collators write it: one letter, then for a further
+# copy of a chain in the assembly its copy number ("A-2", or "A2" from
+# collate_ppi.py, which removes the "-").
+_CHAIN_ID = r"([A-Z])(?:-?([0-9]+))?"
+_CHAIN_PAIR = re.compile(_CHAIN_ID * 2)
+
+
+def split_chain_pair(label: str) -> tuple[str, str]:
+    """
+    The two reference chain IDs of an interface label from collate_ppi.py or
+    collate_DockQ.py, which concatenate the IDs without a separator (e.g. "AA2"
+    or "AA-2" for A with A-2). This relies on every chain ID being one letter
+    with an optional copy number, true of every published collated result.
+    Labels that don't split that way are an error. This would silently misparse
+    a pair like "AA" with "2" as "A" with "A-2", but no collated result has IDs
+    like that.
+    """
+    m = _CHAIN_PAIR.fullmatch(label)
+    if m is None:
+        raise ValueError(f"interface label {label!r} is not two chain IDs of the form "
+                         "<letter>[<copy number>]")
+    letter_1, copy_1, letter_2, copy_2 = m.groups()
+    return _chain_id(letter_1, copy_1), _chain_id(letter_2, copy_2)
+
+
+def _chain_id(letter: str, copy: str | None) -> str:
+    """A chain ID with its copy number written as in metadata.csv ("A-2")."""
+    return f"{letter}-{copy}" if copy else letter
+
+
+def interface_unit(target: str, chain_1: str, chain_2: str) -> str:
+    """The unit of a chain-pair interface: "<TARGET>:<chain>|<chain>", the chains sorted."""
+    return f"{target}:" + "|".join(sorted((chain_1, chain_2)))
 
 
 def restrict_to_interfaces(tables: dict, allowed: dict) -> dict:
@@ -1051,11 +1090,6 @@ def restrict_to_interfaces(tables: dict, allowed: dict) -> dict:
     for cat, (df, primary, metrics) in tables.items():
         keep = allowed.get(cat)
         if keep and primary in ("dockq", "lddt_pli"):
-            units = df["unit"].astype(str)
-            if CATEGORY_SCORER.get(cat) != OST_PL:
-                # normalise chain-pair order, e.g. "7WKP:BA" -> "7WKP:AB"
-                units = units.map(lambda u: u.split(":")[0] + ":" + "".join(sorted(u.split(":")[1])))
-            df = df.assign(unit=units)
             dropped = sorted(set(df["unit"]) - keep)
             if dropped:
                 print(f"[analyze] {cat}: ignoring interfaces not listed in the bundle: {dropped}")

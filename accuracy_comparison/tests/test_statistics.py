@@ -439,9 +439,42 @@ def test_collated_rows_without_an_interface_are_dropped():
                         "8abc,0,2,AB,0.8\n"
                         "8def,0,1,,\n")
         df, _, _ = acc.load_collated(path, CATEGORY)
-    assert list(df["unit"]) == ["8ABC:AB", "8ABC:AB"]
-    kept = acc.restrict_to_interfaces({CATEGORY: (df, METRIC, [])}, {CATEGORY: {"8ABC:AB", "8DEF:AB"}})
+    assert list(df["unit"]) == ["8ABC:A|B", "8ABC:A|B"]
+    kept = acc.restrict_to_interfaces({CATEGORY: (df, METRIC, [])}, {CATEGORY: {"8ABC:A|B", "8DEF:A|B"}})
     assert len(kept[CATEGORY][0]) == 2
+
+
+def test_listed_interfaces_with_chain_copies_are_kept():
+    with tempfile.TemporaryDirectory() as d:
+        bundle = Path(d)
+        (bundle / "metadata.csv").write_text(
+            "query,interface_chain_1,interface_chain_2,chain_id,modality,reference_basename,group\n"
+            f"8Q70,A,A-2,,protein_protein,8q70-assembly1.cif,{CATEGORY}\n"
+            f"7WKP,B,A,,protein_protein,7wkp-assembly1.cif,{CATEGORY}\n")
+        # collate_ppi.py writes ref_interface with "-" removed from the chain IDs.
+        path = bundle / "collated.csv"
+        path.write_text("pdbid,seed_number,sample_number,ref_interface,dockq\n"
+                        "8q70,0,1,AA2,0.7\n"
+                        "7wkp,0,1,AB,0.8\n"
+                        "7wkp,0,1,AC,0.9\n")
+        df, _, _ = acc.load_collated(path, CATEGORY)
+        kept = acc.restrict_to_interfaces({CATEGORY: (df, METRIC, [])}, acc.bundle_interfaces(bundle))
+    assert list(kept[CATEGORY][0]["unit"]) == ["8Q70:A|A-2", "7WKP:A|B"]
+
+
+def test_chain_pair_labels_of_both_collators_are_split():
+    # collate_ppi.py (sorted IDs, "-" removed) and collate_DockQ.py (DockQ's order, "-" kept)
+    cases = {"AB": ("A", "B"), "AA2": ("A", "A-2"), "A2B2": ("A-2", "B-2"), "A2B": ("A-2", "B"),
+             "BA": ("B", "A"), "AB-2": ("A", "B-2"), "A-2B-2": ("A-2", "B-2"), "B-2A": ("B-2", "A"),
+             "A12B": ("A-12", "B")}
+    assert {label: acc.split_chain_pair(label) for label in cases} == cases
+    assert acc.interface_unit("7WKP", "B-2", "A") == acc.interface_unit("7WKP", "A", "B-2") == "7WKP:A|B-2"
+    for label in ("A", "ABC", "AABB", "A2", "2AB", "aB", "A-B", ""):
+        try:
+            acc.split_chain_pair(label)
+        except ValueError:
+            continue
+        raise AssertionError(f"{label!r} accepted")
 
 
 def test_small_sample_interval_is_widened():
