@@ -477,6 +477,18 @@ def test_chain_pair_labels_of_both_collators_are_split():
         raise AssertionError(f"{label!r} accepted")
 
 
+def test_common_targets_only_keeps_targets_every_config_predicted():
+    df = pd.DataFrame({"target": ["aaa", "BBB", "CCC"], "lddt_score": [0.9, 0.8, 0.7]})
+    tables = {"base": {"monomer_protein": (df, "lddt_score", [])},
+              "cand": {"monomer_protein": (df[df["target"] != "CCC"], "lddt_score", [])}}
+    predicted = {"base": {"monomer_protein": {("AAA", 0, 1), ("BBB", 0, 1), ("CCC", 0, 1)}},
+                 "cand": {"monomer_protein": {("AAA", 0, 1), ("BBB", 0, 1)}}}
+    tables, predicted, counts = acc.restrict_to_common_targets(tables, predicted)
+    assert list(tables["base"]["monomer_protein"][0]["target"]) == ["aaa", "BBB"]
+    assert predicted["base"]["monomer_protein"] == {("AAA", 0, 1), ("BBB", 0, 1)}
+    assert counts == {"monomer_protein": 2}
+
+
 def test_small_sample_interval_is_widened():
     """3 targets with changes -0.1, 0, +0.1: a raw percentile bound cannot pass -0.1; the t-scaled one does."""
     ep = acc.clustered_endpoint({"1A:AB": [-0.1], "2B:AB": [0.0], "3C:AB": [0.1]}, 0.05, n_boot=NB)

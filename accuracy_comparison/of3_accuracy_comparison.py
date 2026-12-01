@@ -1834,6 +1834,25 @@ def make_pairplots(out_dir: Path, base_name: str, tables: dict, comparisons: lis
     print(f"[plots] wrote pairplots to {plot_dir}")
 
 
+def restrict_to_common_targets(tables: dict, predicted: dict) -> tuple[dict, dict, dict]:
+    """
+    Keep, per category, only the targets every config has predicted. Returns the
+    restricted tables and predicted sets, and per-category target counts to use as
+    the "in bundle" counts.
+    """
+    if any(p is None for p in predicted.values()):
+        raise SystemExit("--common-targets-only needs every config's predictions folder.")
+    cats = set().union(*(p.keys() for p in predicted.values()))
+    common = {cat: set.intersection(*({t for t, _, _ in p.get(cat, set())} for p in predicted.values()))
+              for cat in cats}
+    tables = {name: {cat: (df[df["target"].str.upper().isin(common.get(cat, set()))], primary, metrics)
+                     for cat, (df, primary, metrics) in t.items()}
+              for name, t in tables.items()}
+    predicted = {name: {cat: {k for k in p.get(cat, set()) if k[0] in common[cat]} for cat in cats}
+                 for name, p in predicted.items()}
+    return tables, predicted, {cat: len(common[cat]) for cat in cats}
+
+
 def analyze(args) -> bool:
     out_dir = Path(args.out_dir)
     cfgs = [yaml.safe_load(Path(a).read_text()) for a in args.configs]
@@ -1843,6 +1862,8 @@ def analyze(args) -> bool:
     predicted = {a["name"]: load_predicted(out_dir / "configs" / a["name"]) for a in cfgs}
     reasons = {a["name"]: failure_reasons(out_dir / "configs" / a["name"]) for a in cfgs}
     in_bundle = bundle_target_counts(Path(args.bundle))
+    if getattr(args, "common_targets_only", False):
+        tables, predicted, in_bundle = restrict_to_common_targets(tables, predicted)
     calib = load_calibration(getattr(args, "calibration", None))
     check_calibration(calib, getattr(args, "calibration", None),
                       set(tables[cfgs[0]["name"]]) | {c for c in in_bundle if c in CATEGORY_METRICS})
@@ -1902,6 +1923,8 @@ def analyze(args) -> bool:
             comparisons.append({"candidate": cfg["name"], "baseline": f"{label} (published)",
                                 "results": res, "gating": False})
     overall = report(out_dir, comparisons, args.threshold)
+    if getattr(args, "no_plots", False):
+        return overall
     try:
         make_plots(out_dir, base_name, tables, comparisons, args.threshold)
         make_pairplots(out_dir, base_name, tables, comparisons)
@@ -2261,6 +2284,13 @@ def main() -> int:
                    help="Do not re-run configs whose earlier run in --out-dir finished "
                         "(e.g. to add candidates to an earlier run against the same baseline).")
     r.add_argument("--strict", action="store_true", help="Exit 1 unless the overall verdict is PASS (also on INCONCLUSIVE or INCOMPLETE).")
+    r.add_argument("--no-analysis", action="store_true",
+                   help="Predict and score only; skip the comparison (e.g. for one chunk of targets of a "
+                        "longer run, analysed later with --analyze-only).")
+    r.add_argument("--no-plots", action="store_true", help="Skip the plots (they take long for many targets).")
+    r.add_argument("--common-targets-only", action="store_true",
+                   help="Compare only targets that every config has predicted, e.g. to look at a run "
+                        "in progress. Coverage and INCOMPLETE then refer to those targets only.")
 
     c = sub.add_parser("calibrate", help="Derive per-category thresholds from runs of harmless changes.")
     c.add_argument("--out-dir", required=True, type=Path,
@@ -2366,6 +2396,8 @@ def main() -> int:
         if bad:
             print(f"[run] WARNING: configs with a non-zero job exit: {bad} (see configs/<name>/job.*.out); "
                   "comparing whatever was scored.")
+        if args.no_analysis:
+            return 1 if bad else 0
 
     overall = analyze(args)
     return 1 if (args.strict and not overall) else 0
