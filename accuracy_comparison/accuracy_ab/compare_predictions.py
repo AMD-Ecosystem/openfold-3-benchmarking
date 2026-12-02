@@ -57,15 +57,15 @@ chains of any length are compared. Non-polymer chains (ions, ligands) are not
 in OpenStructure's chain mapping and are left out of the secondary coordinate
 metrics except kabsch_rmsd_by_name.
 
-Layout expected in both directories (the tool's configs/<name>/predictions):
-  <category>/<target>/seed_<s>/<target>_seed_<s>_sample_<n>_model.cif
-  (+ _confidences_aggregated.json); pLDDT is read from the B-factor column.
+Inputs are prediction manifests (schemas.py; confidences from the manifest), or
+OpenFold3 predictions directories (the tool's configs/<name>/predictions), read
+with the OpenFold3 adapter. pLDDT is read from the B-factor column.
 
-Run with a Python that has numpy (e.g. the ost conda env), with `ost` on PATH
-or passed as --ost:
+Run with a Python that has numpy, with `ost` on PATH, passed as --ost, or run
+through --ost-hook (e.g. 'conda run -n ost'):
 
-  python3 compare_predictions.py --baseline DIR --candidate [NAME=]DIR ... --out-dir OUT \\
-    [--workers 32] [--max-spread-pairs 4]
+  python3 compare_predictions.py --baseline DIR|MANIFEST --candidate [NAME=]DIR|MANIFEST ... \\
+    --out-dir OUT [--workers 32] [--max-spread-pairs 4]
 
 Writes OUT/pairs.csv (one row per pair) and OUT/summary.md (per category and
 kind: median and 90th percentile). Per-pair OpenStructure outputs are cached
@@ -87,11 +87,13 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
-COMPARE_STRUCTURES = HERE.parent / "scripts" / "ost_compare_structures_unrounded.py"
+from accuracy_ab.adapters.of3 import of3_manifest
+from accuracy_ab.envhook import EnvHook
+from accuracy_ab.schemas import PredictionRecord, read_manifest
+
+COMPARE_STRUCTURES = Path(__file__).resolve().parents[2] / "scripts" / "ost_compare_structures_unrounded.py"
 # mmCIF tokens: quoted strings (atom names like "C1'") or bare words.
 TOKEN_RE = re.compile(r"\"[^\"]*\"|'[^']*'|\S+")
-MODEL_RE = re.compile(r"^(?P<target>.+)_seed_(?P<seed>\d+)_sample_(?P<sample>\d+)_model\.cif$")
 PLDDT_CUTOFF = 80.0
 OST_TIMEOUT_S = 600
 # Part of the cached compare-structures file name; bump when OST_OPTIONS change.
@@ -111,15 +113,19 @@ SUMMARY_METRICS = [
 SIMILARITY_METRICS = {"lddt", "tm_score", "dockq_min", "ilddt", "lddt_pli"}
 
 
-def find_structures(root: Path) -> dict[tuple, Path]:
-    """{(category, target, seed, sample): model path} under a predictions dir."""
-    found = {}
-    for path in root.glob("*/*/seed_*/*_model.cif"):
-        m = MODEL_RE.match(path.name)
-        if m:
-            found[(path.parts[-4], m["target"], int(m["seed"]), int(m["sample"]))] = path
+def structure_key(r: PredictionRecord) -> tuple[str, str, int, int]:
+    return r.category, r.target, r.seed, r.sample
+
+
+def find_structures(spec: Path) -> dict[tuple, PredictionRecord]:
+    """
+    {(category, target, seed, sample): record} of the predicted structures in a
+    prediction manifest (a .csv file) or an OpenFold3 predictions directory.
+    """
+    records = read_manifest(spec) if spec.is_file() else of3_manifest(spec)
+    found = {structure_key(r): r for r in records if r.predicted}
     if not found:
-        raise SystemExit(f"no *_model.cif files under {root}")
+        raise SystemExit(f"no predicted structures in {spec}")
     return found
 
 
@@ -219,12 +225,12 @@ def coordinate_metrics(a: Structure, b: Structure, mapping: dict[str, str]) -> d
     return out
 
 
-def confidence_metrics(path_a: Path, path_b: Path) -> dict:
-    def agg(p):
-        return json.loads(Path(str(p).replace("_model.cif", "_confidences_aggregated.json")).read_text())
-    a, b = agg(path_a), agg(path_b)
-    return {f"d_{k}": b[src] - a[src] for k, src in
-            (("ptm", "ptm"), ("iptm", "iptm"), ("ranking_score", "sample_ranking_score"))}
+def confidence_metrics(a: PredictionRecord, b: PredictionRecord) -> dict:
+    out = {}
+    for k in ("ptm", "iptm", "ranking_score"):
+        va, vb = getattr(a, k), getattr(b, k)
+        out[f"d_{k}"] = vb - va if va is not None and vb is not None else None
+    return out
 
 
 def run_ost(cmd: list[str], out_json: Path) -> dict:
@@ -258,8 +264,8 @@ def mmcif_loop(lines: list[str], category: str) -> list[dict[str, str]]:
     return rows
 
 
-def compare_structures(path_a: Path, path_b: Path, out_json: Path, ost_bin: str, extra: list[str]) -> dict:
-    s = run_ost([ost_bin, str(COMPARE_STRUCTURES), "-m", str(path_b), "-r", str(path_a), "-mf", "cif", "-rf", "cif",
+def compare_structures(path_a: Path, path_b: Path, out_json: Path, ost: tuple[str, ...], extra: list[str]) -> dict:
+    s = run_ost([*ost, str(COMPARE_STRUCTURES), "-m", str(path_b), "-r", str(path_a), "-mf", "cif", "-rf", "cif",
                  "--lddt", "--ilddt", "--dockq", "--tm-score", "--rigid-scores", "--fault-tolerant", *OST_OPTIONS,
                  *extra], out_json)
     if s.get("status") != "SUCCESS":
@@ -267,7 +273,7 @@ def compare_structures(path_a: Path, path_b: Path, out_json: Path, ost_bin: str,
     return s
 
 
-def ost_metrics(path_a: Path, path_b: Path, cat: str, cache: Path, ost_bin: str,
+def ost_metrics(path_a: Path, path_b: Path, cat: str, cache: Path, ost: tuple[str, ...],
                 same_sample: bool) -> tuple[dict, dict[str, str]]:
     """
     OpenStructure scores of b against a, and the chain mapping {chain of a: chain of b} used.
@@ -278,12 +284,12 @@ def ost_metrics(path_a: Path, path_b: Path, cat: str, cache: Path, ost_bin: str,
     For the same (target, seed, sample), chains paired by name are also scored and the mapping
     with the higher lDDT (then lower dRMSD) is kept; `chain_mapping_source` records which.
     """
-    s = compare_structures(path_a, path_b, cache / f"structures_{OST_OPTIONS_VERSION}.json", ost_bin, [])
+    s = compare_structures(path_a, path_b, cache / f"structures_{OST_OPTIONS_VERSION}.json", ost, [])
     source = "openstructure"
     if same_sample:
         chains = [c for group in s["chem_groups"] for c in group]
         by_name = compare_structures(path_a, path_b, cache / f"structures_by_name_{OST_OPTIONS_VERSION}.json",
-                                     ost_bin, ["-c", *(f"{c}:{c}" for c in chains)])
+                                     ost, ["-c", *(f"{c}:{c}" for c in chains)])
         if (by_name["lddt"], -by_name["drmsd"]) > (s["lddt"], -s["drmsd"]):
             s, source = by_name, "by_name"
     dockq = [d for d in s.get("dockq") or [] if d is not None]
@@ -291,7 +297,7 @@ def ost_metrics(path_a: Path, path_b: Path, cat: str, cache: Path, ost_bin: str,
            "rmsd": s.get("rmsd"), "dockq_mean": mean_or_none(dockq), "dockq_min": min(dockq) if dockq else None,
            "n_interfaces": len(dockq), "chain_mapping_source": source}
     if "ligand" in cat:
-        lig = run_ost([ost_bin, "compare-ligand-structures", "-m", str(path_b), "-r", str(path_a), "-mf", "cif",
+        lig = run_ost([*ost, "compare-ligand-structures", "-m", str(path_b), "-r", str(path_a), "-mf", "cif",
                        "-rf", "cif", "--lddt-pli", "--rmsd", "--fault-tolerant"], cache / "ligands.json")
         out["lddt_pli"] = mean_or_none(x["score"] for x in lig["lddt_pli"]["assigned_scores"])
         out["ligand_rmsd"] = mean_or_none(x["score"] for x in lig["rmsd"]["assigned_scores"])
@@ -300,17 +306,19 @@ def ost_metrics(path_a: Path, path_b: Path, cat: str, cache: Path, ost_bin: str,
 
 
 def score_pair(job: tuple) -> dict:
-    kind, key_a, key_b, path_a, path_b, out_dir, ost_bin = job
+    kind, rec_a, rec_b, out_dir, ost = job
+    key_a, key_b = structure_key(rec_a), structure_key(rec_b)
+    path_a, path_b = Path(rec_a.model_path), Path(rec_b.model_path)
     cat, target, seed_a, sample_a = key_a
     _, _, seed_b, sample_b = key_b
     tag = f"{target}_s{seed_a}n{sample_a}_s{seed_b}n{sample_b}"
     row = {"kind": kind, "category": cat, "target": target, "seed_a": seed_a, "sample_a": sample_a,
            "seed_b": seed_b, "sample_b": sample_b}
-    scores, mapping = ost_metrics(path_a, path_b, cat, out_dir / "ost" / kind / cat / tag, ost_bin,
+    scores, mapping = ost_metrics(path_a, path_b, cat, out_dir / "ost" / kind / cat / tag, ost,
                                   same_sample=key_a == key_b)
     row.update(scores)
     row.update(coordinate_metrics(read_structure(path_a), read_structure(path_b), mapping))
-    row.update(confidence_metrics(path_a, path_b))
+    row.update(confidence_metrics(rec_a, rec_b))
     return row
 
 
@@ -350,21 +358,27 @@ def candidate_name_and_dir(spec: str) -> tuple[str, Path]:
         name, path = spec.split("=", 1)
         return name, Path(path)
     path = Path(spec)
+    if path.suffix == ".csv":
+        return path.stem, path
     return (path.parent.name if path.name == "predictions" else path.name), path
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--baseline", required=True, type=Path, help="Predictions dir of the reference run.")
+    ap.add_argument("--baseline", required=True, type=Path,
+                    help="Prediction manifest (.csv) or OpenFold3 predictions dir of the reference run.")
     ap.add_argument("--candidate", required=True, action="append",
-                    help="[NAME=]predictions dir of a run to compare (repeatable). NAME defaults to the "
-                         "config name for <run>/configs/<name>/predictions, else the dir name.")
+                    help="[NAME=]manifest or predictions dir of a run to compare (repeatable). NAME defaults to "
+                         "the manifest's file stem, the config name for <run>/configs/<name>/predictions, or "
+                         "the dir name.")
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     ap.add_argument("--max-spread-pairs", type=int, default=4,
                     help="At most this many sample (seed) pairs per target and seed (sample index).")
     ap.add_argument("--ost", default="ost", help="OpenStructure launcher for the actions.")
-    args = ap.parse_args()
+    ap.add_argument("--ost-hook", default="",
+                    help="Command prefix that runs --ost in its environment, e.g. 'conda run -n ost'.")
+    args = ap.parse_args(argv)
 
     candidates = dict(candidate_name_and_dir(c) for c in args.candidate)
     if len(candidates) != len(args.candidate) or {"sample", "seed"} & set(candidates):
@@ -377,11 +391,12 @@ def main() -> int:
         if missing:
             print(f"[compare] {name}: {len(missing)} structures are in only one of the two dirs "
                   f"(skipped), e.g. {missing[:3]}")
-        jobs += [(name, k, k, base[k], cand[k]) for k in sorted(set(base) & set(cand))]
+        jobs += [(name, base[k], cand[k]) for k in sorted(set(base) & set(cand))]
     for kind in ("sample", "seed"):
-        jobs += [(kind, a, b, base[a], base[b]) for a, b in spread_pairs(base, kind, args.max_spread_pairs)]
+        jobs += [(kind, base[a], base[b]) for a, b in spread_pairs(base, kind, args.max_spread_pairs)]
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    jobs = [(*j, args.out_dir, args.ost) for j in jobs]
+    ost = EnvHook.parse(args.ost_hook).command(args.ost)
+    jobs = [(*j, args.out_dir, tuple(ost)) for j in jobs]
     print(f"[compare] {len(jobs)} pairs with {args.workers} workers", flush=True)
 
     rows = []
