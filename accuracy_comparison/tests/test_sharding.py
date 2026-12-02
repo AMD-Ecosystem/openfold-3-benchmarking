@@ -354,6 +354,19 @@ def test_chain_pair_labels_of_the_collators_are_split():
         raise AssertionError(f"{label!r} accepted")
 
 
+def test_collated_rows_without_an_interface_are_dropped():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "collated.csv"
+        # collate_ppi.py's row for a structure in which no interface could be mapped
+        path.write_text("pdbid,seed_number,sample_number,ref_interface,dockq\n"
+                        "8ABC,0,1,AB,0.7\n"
+                        "8ABC,0,2,AB,0.8\n"
+                        "8DEF,0,1,,\n")
+        cat = load_categories()["interface_protein_protein"]
+        scores = from_collated(path, cat, None, {"8ABC": {"8ABC:A|B"}, "8DEF": {"8DEF:A|B"}})
+    assert sorted(scores.loc[scores["metric"] == "dockq", "unit"]) == ["8ABC:A|B", "8ABC:A|B"]
+
+
 def test_common_targets_only_keeps_targets_every_config_predicted():
     df = pd.DataFrame({"target": ["AAA", "BBB", "CCC"], "lddt_score": [0.9, 0.8, 0.7]})
     base = Arm("base", {"monomer_protein": CategoryTable(df, "lddt_score", [])},

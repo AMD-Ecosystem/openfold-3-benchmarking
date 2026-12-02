@@ -24,16 +24,16 @@ from pathlib import Path
 import pandas as pd
 
 
-def bundle_categories(bundle: Path) -> dict[str, str]:
-    """{query: category} from selection.csv."""
+def bundle_selection(bundle: Path) -> list[tuple[str, str]]:
+    """(category, query) rows of selection.csv. A query can be listed in several categories."""
     lines = (bundle / "selection.csv").read_text().splitlines()[1:]
-    return {q: cat for cat, q in (line.split(",") for line in lines if line.strip())}
+    return [(cat, q) for cat, q in (line.split(",") for line in lines if line.strip())]
 
 
 def bundle_target_counts(bundle: Path) -> dict[str, int]:
     """Targets per category in the bundle's selection.csv."""
     out: dict[str, int] = {}
-    for cat in bundle_categories(bundle).values():
+    for cat, _ in bundle_selection(bundle):
         out[cat] = out.get(cat, 0) + 1
     return out
 
