@@ -12,15 +12,19 @@ It uses, unchanged:
   (e.g. `FB-mini`, 27 FoldBench targets, 3 per category, or
   `FB-all-no-protein-ligand`, about 1,000 targets), with MSAs, templates and
   reference structures.
-- Scoring: `scripts/run_ost.py`, `collate_ppi.py`, `collate_pli.py`,
-  `foldbench_dockq/run_DockQ.py` and `collate_DockQ.py` from this repository.
+- Scoring: `scripts/run_ost.py` and `foldbench_dockq/run_DockQ.py` from this
+  repository; their outputs are read the way `collate_ppi.py`, `collate_pli.py`
+  and `collate_DockQ.py` read them.
 
 `of3_accuracy_comparison.py` adds running two code versions (locally or
 through Slurm, optionally split across GPUs) and the statistical comparison.
 
 ## Files
 
-- `of3_accuracy_comparison.py` - the tool.
+- `of3_accuracy_comparison.py` - the tool (command line).
+- `accuracy_ab/` - the package behind it: `run.py` runs OpenFold3; `score.py`, `analyze.py` and the rest work on prediction manifests and score tables of any model (see scoring and analysis for other models).
+- `accuracy_ab/categories/foldbench.yml` - how each category is scored and judged (scorer, primary metric, success rules, margins); `--categories` selects another file.
+- `compare_predictions.py` - prediction-vs-prediction agreement between two runs.
 - `configs/baseline.yml`, `configs/candidate.yml` - config templates for the two code versions (edit `candidate.yml`).
 - `configs/sensitivity/` - configs that reduce accuracy by graded amounts, for testing the comparison itself (see sensitivity testing).
 - `configs/harmless/` - harmless changes that only reorder arithmetic, for calibration (see calibration).
@@ -37,7 +41,11 @@ You need a machine with one or more GPUs, and:
 2. An OpenStructure env (the main README's instructions, or
    `bash setup_ost_env.sh <install-dir>`), with `pandas scipy seaborn
    matplotlib pyyaml` for the comparison. OST 2.8 and newer work; the tool
-   picks the right flags for the installed version.
+   picks the right flags for the installed version. Without conda, pass
+   `--ost-hook` and `--dockq-hook` instead: a command prefix that runs a command
+   in the OpenStructure environment, and in one with the DockQ dependencies
+   (e.g. `--ost-hook "apptainer exec ost.sif"`, or `--ost-hook ""` for the
+   current environment).
 3. `pip install biopython parallelbar` in the OpenFold3 env (DockQ scoring).
 4. The benchmark bundle and a checkpoint:
 
@@ -167,8 +175,12 @@ In `--out-dir`:
 - `plots/pairplots_<candidate>_vs_<baseline>.pdf` - pairplots of all available
   metrics (baseline vs candidate): one page per category with all targets
   pooled, then one page per target or interface.
-- `configs/<name>/collated/<category>.csv` - per-structure scores from the
-  benchmarking collators.
+- `configs/<name>/manifest.csv` - every structure the config predicted or failed
+  to predict (the prediction manifest), and `configs/<name>/scores.csv` - its
+  scores and failures, one row per unit, structure and metric (the score table).
+  Runs made with earlier versions of the tool have `collated/<category>.csv`
+  instead; `--analyze-only` reads those too.
+- `configs/<name>/scoring/` - per-structure OpenStructure and DockQ outputs and logs.
 - `configs/<name>/job.*.out` - inference and scoring logs.
 
 ## How the verdict works
@@ -385,20 +397,38 @@ python3 of3_accuracy_comparison.py sensitivity --out-dir runs/sensitivity --bund
 change, and false alarms on the harmless changes), `sensitivity.csv`,
 `sensitivity_detail.csv` and `plots/sensitivity.png`.
 
+## Scoring and analysis for other models
+
+Scoring and analysis do not depend on OpenFold3. Their inputs:
+
+- A prediction manifest (`accuracy_ab/schemas.py`): one CSV row per structure
+  with category, target, seed, sample, predicted and reference structure paths,
+  the interfaces to score, the model's ranking score, and a failure reason for
+  structures that could not be predicted. A model adapter writes it from the
+  model's output folder; `accuracy_ab/adapters/of3.py` is the OpenFold3 one.
+- A category file (`accuracy_ab/categories/foldbench.yml`).
+
+`accuracy_ab.score.score(manifest, categories, work_dir, settings)` returns the
+score table of one arm; `accuracy_ab.analyze.analyze_arms` compares arms'
+score tables and `accuracy_ab.report.report` writes `report.md` and the CSVs.
+`compare_predictions.py` accepts manifests as well as OpenFold3 prediction
+folders.
+
 ## Known limitations
 
 - Antibody-antigen interfaces are scored with OpenStructure's DockQ (as the
   benchmarking repo does for FoldBench protein-protein), not with the repo's
   `evaluate_abag.py`, which needs preprocessed ground truth that bundles don't
   include.
-- `collate_pli.py` parses fixed filename fields, so `of3_accuracy_comparison.py` exposes the
-  reference structures under compatible names for protein-ligand scoring.
+- The scoring scripts parse target, seed and sample from file names, so each
+  structure is linked into their input folders under a name derived from its
+  target (`score.safe_id`); query names containing "_" score correctly.
 - Scores depend on the OpenStructure version; baseline and candidate are always scored
   with the same one, but numbers are not directly comparable with results
   produced by a different version.
 - FB-mini has 2-6 targets per category, so it is a screen only: it can show a
   large loss (WORSE) but can never PASS a category. Use full FoldBench (or
   another set with at least 10 targets per category) for an actual verdict.
-- Only the FoldBench categories are wired up. Other bundles in
-  `prepared_benchmarks/` (e.g. Runs N' Poses, the GDM antibody sets) need their
-  categories mapped to a scorer first.
+- Only the FoldBench categories are defined. Other bundles in
+  `prepared_benchmarks/` (e.g. Runs N' Poses, the GDM antibody sets) need a
+  category file that maps their categories to a scorer first.
