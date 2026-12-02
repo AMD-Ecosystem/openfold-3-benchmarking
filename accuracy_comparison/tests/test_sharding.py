@@ -29,6 +29,7 @@ import tempfile
 from pathlib import Path
 
 import pandas as pd
+import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -377,6 +378,57 @@ def test_common_targets_only_keeps_targets_every_config_predicted():
     assert list(base.tables["monomer_protein"].df["target"]) == ["AAA", "BBB"]
     assert base.predicted["monomer_protein"] == {("AAA", 0, 1), ("BBB", 0, 1)}
     assert counts == {"monomer_protein": 2}
+
+
+def test_ordered_batches_follow_the_order_round_robin():
+    order = ([("A", f"a{i}") for i in range(10)] + [("B", f"b{i}") for i in range(10)]
+             + [("A", f"a{i}") for i in range(10, 13)] + [("B", "b10")])
+    shards = acc.ordered_batches(order, 3)
+    assert [[(c, len(ns)) for c, ns in sh] for sh in shards] == [[("A", 10), ("B", 1)], [("B", 10)], [("A", 3)]]
+    assert sorted((c, n) for sh in shards for c, ns in sh for n in ns) == sorted(order)
+    assert acc.ordered_batches([("A", f"a{i}") for i in range(12)], 1) == [[("A", [f"a{i}" for i in range(10)]),
+                                                                           ("A", ["a10", "a11"])]]
+
+
+def test_target_order_selects_and_orders_targets():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        bundle = make_bundle(tmp, {"monomer_protein": 5, "interface_protein_rna": 3})
+        order = [("interface_protein_rna", "INTE001"), ("monomer_protein", "mono003"), ("monomer_protein", "MONO000")]
+        r = acc.resolve_bundle(bundle, "all", [0], tmp / "out", order=order)
+        assert r["order"] == [("interface_protein_rna", "INTE001"), ("monomer_protein", "MONO003"),
+                              ("monomer_protein", "MONO000")]
+        assert sorted(json.loads(Path(r["queries"]["monomer_protein"]).read_text())["queries"]) == \
+            ["MONO000", "MONO003"]
+        assert (tmp / "out" / "inputs" / "order.csv").read_text().splitlines()[1] == "interface_protein_rna,INTE001"
+        for bad in ([("interface_protein_rna", "MONO003")], [("interface_protein_rna", "INTE001")] * 2):
+            with pytest.raises(SystemExit):
+                acc.resolve_bundle(bundle, "all", [0], tmp / "bad", order=bad)
+        with pytest.raises(SystemExit, match="replaces"):
+            acc.resolve_bundle(bundle, "INTE001", [0], tmp / "bad", order=order)
+
+
+def test_config_shards_and_work_order_shape_the_job_scripts():
+    import argparse
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        resolved = fake_resolved(tmp, {"monomer_protein": 4, "monomer_rna": 2})
+        order = [("monomer_rna", "monomer_rna_1"), ("monomer_protein", "monomer_protein_2"),
+                 ("monomer_protein", "monomer_protein_0"), ("monomer_rna", "monomer_rna_0")]
+        resolved.update(runner={"experiment_settings": {}}, order=order)
+        args = argparse.Namespace(seed_list=[0], samples=2, checkpoint="/ckpt.pt", of3_env="of3",
+                                  shards=1, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
+                                  conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
+                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None,
+                                  categories=DEFAULT_CATEGORY_FILE, ost_hook=None, dockq_hook=None)
+        jobs = acc.write_config_jobs({"name": "cand", "shards": 2}, resolved, args, tmp / "configs" / "cand")
+        assert sorted(jobs) == ["cand/s0", "cand/s1"]
+        s0 = jobs["cand/s0"].read_text()
+        assert s0.index("query_000_monomer_rna.json") < s0.index("query_001_monomer_rna.json")
+        inputs = tmp / "configs" / "cand" / "shards" / "s0" / "inputs"
+        assert list(json.loads((inputs / "query_001_monomer_rna.json").read_text())["queries"]) == ["monomer_rna_0"]
+        s1 = (tmp / "configs" / "cand" / "shards" / "s1" / "inputs" / "query_000_monomer_protein.json").read_text()
+        assert list(json.loads(s1)["queries"]) == ["monomer_protein_2", "monomer_protein_0"]
 
 
 if __name__ == "__main__":

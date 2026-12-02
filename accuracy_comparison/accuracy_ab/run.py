@@ -81,15 +81,24 @@ def bundle_original_root(bundle: Path) -> str | None:
 
 def resolve_bundle(bundle: Path, targets: str, seeds: list[int], out_dir: Path,
                    per_category: int | None = None, sample_seed: int = 0,
-                   category_names: set[str] | None = None) -> dict:
+                   category_names: set[str] | None = None,
+                   order: list[tuple[str, str]] | None = None) -> dict:
     """
     Returns {category: path_to_query_json} for the selected targets, with all
     bundle paths rewritten to this machine, plus a resolved base runner dict.
     targets may name whole categories (category_names, default: those of the default
     category file). With per_category,
     keeps a reproducible random subset of at most that many targets per category
-    (same subset for the same seed and bundle).
+    (same subset for the same seed and bundle). order: instead of targets, the
+    (category, target) pairs to run, in the order to run them (kept as "order").
     """
+    if order is not None:
+        if targets.strip().lower() != "all" or per_category:
+            raise SystemExit("[bundle] a work order replaces --targets and --per-category")
+        names = [q for _, q in order]
+        if len(set(n.upper() for n in names)) != len(names):
+            raise SystemExit("[bundle] the work order lists a target twice")
+        targets = ",".join(names)
     bundle = bundle.resolve()
     category_names = set(load_categories()) if category_names is None else category_names
     old_root = bundle_original_root(bundle)
@@ -145,7 +154,26 @@ def resolve_bundle(bundle: Path, targets: str, seeds: list[int], out_dir: Path,
     runner = yaml.safe_load(runner_src.read_text())
     if old_root:
         runner = replace_prefix(runner, old_root, str(bundle))
-    return {"queries": query_paths, "runner": runner}
+    resolved = {"queries": query_paths, "runner": runner}
+    if order is not None:
+        resolved["order"] = _resolve_order(order, per_cat)
+        (qdir / "order.csv").write_text(
+            "category,query\n" + "".join(f"{c},{q}\n" for c, q in resolved["order"]))
+    return resolved
+
+
+def _resolve_order(order: list[tuple[str, str]], per_cat: dict[str, dict]) -> list[tuple[str, str]]:
+    """The work order with the bundle's spelling of each name; its categories must be the bundle's."""
+    found = {n.upper(): (cat, n) for cat, qs in per_cat.items() for n in qs}
+    out = []
+    for cat, q in order:
+        if q.upper() not in found:
+            raise SystemExit(f"[bundle] work order target {q} is not in the bundle")
+        if found[q.upper()][0] != cat:
+            raise SystemExit(f"[bundle] work order lists {q} under {cat}; the tool runs it under "
+                             f"{found[q.upper()][0]} (a query in two categories runs in the last one)")
+        out.append(found[q.upper()])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -327,12 +355,49 @@ def shard_assignment(resolved: dict, n_shards: int) -> list[dict[str, list[str]]
     return [sh for sh in shards if sh]
 
 
+# Consecutive targets of one category in a work order are predicted together, at most this
+# many per run_openfold call.
+ORDER_BATCH = 10
+Batch = tuple[str, list[str]]   # (category, target names), one run_openfold call per seed
+
+
+def ordered_batches(order: list[tuple[str, str]], n_shards: int) -> list[list[Batch]]:
+    """
+    Split a work order of (category, target) into batches of consecutive targets of one
+    category (at most ORDER_BATCH), dealt round-robin to n_shards shards, so each shard
+    works through the order and every config follows it whatever its shard count.
+    """
+    batches: list[Batch] = []
+    for cat, name in order:
+        if batches and batches[-1][0] == cat and len(batches[-1][1]) < ORDER_BATCH:
+            batches[-1][1].append(name)
+        else:
+            batches.append((cat, [name]))
+    shards: list[list[Batch]] = [[] for _ in range(n_shards)]
+    for i, b in enumerate(batches):
+        shards[i % n_shards].append(b)
+    return [sh for sh in shards if sh]
+
+
+def shard_batches(resolved: dict, n_shards: int) -> list[list[Batch]]:
+    """Per shard, its batches in the order to run them: the work order if given, else by category."""
+    if resolved.get("order"):
+        return ordered_batches(resolved["order"], n_shards)
+    if n_shards == 1:
+        groups = [{cat: sorted(json.loads(Path(p).read_text())["queries"])
+                   for cat, p in resolved["queries"].items()}]
+    else:
+        groups = shard_assignment(resolved, n_shards)
+    return [sorted(g.items()) for g in groups]
+
+
 def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict[str, Path]:
     """
     Job scripts for one config: {job_name: script}. With --shards 1, one job runs
-    inference and scoring for every target. With more shards, each job handles
-    its share of the targets (inference + per-structure scoring); collation runs
-    once all shards are done (see collate_config).
+    inference and scoring for every target. With more shards (the config's own
+    `shards`, else --shards), each job handles its share of the targets (inference +
+    per-structure scoring); collation runs once all shards are done (see
+    collate_config). Each job predicts its batches (see shard_batches) in order.
     """
     config_dir.mkdir(parents=True, exist_ok=True)
     runner = deep_merge(resolved["runner"], cfg.get("runner_overrides") or {})
@@ -367,9 +432,8 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
     packages = ["openfold3", *(x["package"] for x in extras)]
 
     all_queries = {cat: json.loads(Path(p).read_text())["queries"] for cat, p in resolved["queries"].items()}
-    n_shards = max(1, args.shards)
-    groups = shard_assignment(resolved, n_shards) if n_shards > 1 else [
-        {cat: sorted(qs) for cat, qs in all_queries.items()}]
+    n_shards = max(1, int(cfg.get("shards") or args.shards))
+    groups = shard_batches(resolved, n_shards)
     sharded = len(groups) > 1
     jobs = {}
     for k, group in enumerate(groups):
@@ -395,17 +459,18 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
             + "".join(f" --{flag.replace('_', '-')} {shlex.quote(getattr(args, flag))}"
                       for flag in ("ost_hook", "dockq_hook") if getattr(args, flag))
         )
-        for cat, names in sorted(group.items()):
-            (inputs / f"query_{cat}.json").write_text(json.dumps(
+        for b, (cat, names) in enumerate(group):
+            (inputs / f"query_{b:03d}_{cat}.json").write_text(json.dumps(
                 {"seeds": list(seeds), "queries": {n: all_queries[cat][n] for n in names}}, indent=1))
         # Seeds are the outer loop, so a job stopped partway (preemption, time limit)
         # leaves the first seeds done and scored for every target. OF3 writes into
         # staging/; pending moves each finished (target, seed) folder from there into
         # predictions/ with a rename, so scoring never sees a partly written one.
         for seed in seeds:
-            for cat, names in sorted(group.items()):
+            for b, (cat, names) in enumerate(group):
                 staging = work / "staging" / f"seed_{seed}" / cat
-                pending = (f"{tool} pending --query-json {inputs}/query_{cat}.json --pred-dir {pred_root}/{cat} "
+                pending = (f"{tool} pending --query-json {inputs}/query_{b:03d}_{cat}.json "
+                           f"--pred-dir {pred_root}/{cat} "
                            f"--samples {args.samples} --seed {seed} --staging {staging}")
                 predict = (f"run_openfold predict --runner_yaml {seed_runners[seed]} --inference_ckpt_path {ckpt} "
                            f"--output_dir {staging} --num_diffusion_samples {args.samples} "

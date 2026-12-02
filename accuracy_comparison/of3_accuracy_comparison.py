@@ -123,6 +123,18 @@ def config_categories(args) -> Categories:
     return categories
 
 
+def read_target_order(path: Path) -> list[tuple[str, str]]:
+    """(category, query) rows of a --target-order CSV, in file order."""
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f)
+        if not {"category", "query"} <= set(reader.fieldnames or []):
+            raise SystemExit(f"{path}: needs columns category and query, has {reader.fieldnames}")
+        order = [(row["category"], row["query"]) for row in reader]
+    if not order:
+        raise SystemExit(f"{path}: no targets")
+    return order
+
+
 def config_manifest(config_dir: Path, pred_root: Path, bundle: Path, samples: int,
                     with_expected: bool) -> list[PredictionRecord]:
     """
@@ -297,8 +309,13 @@ def main() -> int:
     r.add_argument("--per-category", type=int, default=None,
                    help="Keep a reproducible random subset of at most N targets per category.")
     r.add_argument("--sample-seed", type=int, default=0, help="Seed for --per-category sampling.")
+    r.add_argument("--target-order", type=Path, default=None,
+                   help="CSV with columns category,query: the targets to run, in the order to run them "
+                        "(instead of --targets). Shards take batches of up to 10 consecutive targets of a "
+                        "category round-robin, so every config works through the same order.")
     r.add_argument("--shards", type=int, default=1,
-                   help="Split each config's targets into N jobs (one GPU each); results are collated at the end.")
+                   help="Split each config's targets into N jobs (one GPU each); results are collated at the end. "
+                        "A config's own `shards` overrides this.")
     r.add_argument("--seeds", default="0,1,2,3,4", help="Default matches the published OF3p2 runs.")
     r.add_argument("--samples", type=int, default=5)
     r.add_argument("--checkpoint", required=True)
@@ -419,7 +436,8 @@ def main() -> int:
             (config_dir / of3run.RUN_SETTINGS).write_text(yaml.safe_dump(settings[a["name"]], sort_keys=False))
             of3run.prepare_checkout(a, args)
         resolved = of3run.resolve_bundle(args.bundle, args.targets, args.seed_list, args.out_dir,
-                                         args.per_category, args.sample_seed, set(load_categories(args.categories)))
+                                         args.per_category, args.sample_seed, set(load_categories(args.categories)),
+                                         read_target_order(args.target_order) if args.target_order else None)
         jobs = {}
         for a in cfgs:
             jobs.update(of3run.write_config_jobs(a, resolved, args, args.out_dir / "configs" / a["name"]))
