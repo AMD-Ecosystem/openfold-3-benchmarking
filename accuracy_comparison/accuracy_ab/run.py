@@ -39,6 +39,13 @@ from accuracy_ab.categories import load_categories
 # The command-line tool the job scripts call back into (score, pending).
 TOOL = Path(__file__).resolve().parent.parent / "of3_accuracy_comparison.py"
 
+# Merged over the bundle's runner YAML (a config's runner_overrides still win). Full
+# per-atom confidences as compressed npz instead of JSON (uncompressed JSON was most of
+# a run's disk use), in float32 since OF3's npz default is float16 (openfold-3#165).
+# The aggregated confidences, which the tool reads, stay JSON.
+RUNNER_DEFAULTS = {"output_writer_settings": {"full_confidence_output_format": "npz",
+                                              "full_confidence_output_dtype": "float32"}}
+
 
 def deep_merge(base: dict, override: dict) -> dict:
     out = copy.deepcopy(base)
@@ -400,7 +407,7 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
     collate_config). Each job predicts its batches (see shard_batches) in order.
     """
     config_dir.mkdir(parents=True, exist_ok=True)
-    runner = deep_merge(resolved["runner"], cfg.get("runner_overrides") or {})
+    runner = deep_merge(deep_merge(resolved["runner"], RUNNER_DEFAULTS), cfg.get("runner_overrides") or {})
     seeds = cfg.get("seeds") or args.seed_list
     if isinstance(seeds, str):
         seeds = [int(x) for x in seeds.split(",") if x.strip()]

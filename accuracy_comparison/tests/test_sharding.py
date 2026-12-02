@@ -431,6 +431,26 @@ def test_config_shards_and_work_order_shape_the_job_scripts():
         assert list(json.loads(s1)["queries"]) == ["monomer_protein_2", "monomer_protein_0"]
 
 
+def test_runner_writes_float32_npz_confidences_unless_a_config_overrides_it():
+    import argparse
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        resolved = fake_resolved(tmp, {"monomer_rna": 1})
+        resolved["runner"] = {"experiment_settings": {}, "output_writer_settings": {"structure_format": "cif"}}
+        args = argparse.Namespace(seed_list=[0], samples=1, checkpoint="/ckpt.pt", of3_env="of3",
+                                  shards=1, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
+                                  conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
+                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None,
+                                  categories=DEFAULT_CATEGORY_FILE, ost_hook=None, dockq_hook=None)
+        for name, overrides, expected in (
+                ("a", {}, "npz"),
+                ("b", {"output_writer_settings": {"full_confidence_output_format": "json"}}, "json")):
+            acc.write_config_jobs({"name": name, "runner_overrides": overrides}, resolved, args, tmp / name)
+            writer = yaml.safe_load((tmp / name / "runner.seed_0.yaml").read_text())["output_writer_settings"]
+            assert writer == {"structure_format": "cif", "full_confidence_output_format": expected,
+                              "full_confidence_output_dtype": "float32"}
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):
