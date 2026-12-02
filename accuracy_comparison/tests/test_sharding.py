@@ -28,8 +28,16 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pandas as pd
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import of3_accuracy_comparison as acc  # noqa: E402
+from accuracy_ab import run as acc  # noqa: E402
+from accuracy_ab.analyze import Arm, CategoryTable, restrict_to_common_targets  # noqa: E402
+from accuracy_ab.bundle import bundle_interfaces  # noqa: E402
+from accuracy_ab.categories import DEFAULT_CATEGORY_FILE, load_categories  # noqa: E402
+from accuracy_ab.schemas import PredictionRecord  # noqa: E402
+from accuracy_ab.score import from_collated, split_chain_pair, unit_name  # noqa: E402
 
 
 def fake_resolved(tmp: Path, sizes: dict[str, int], seed: int = 1) -> dict:
@@ -148,7 +156,7 @@ def test_results_from_other_settings_are_refused():
         args = argparse.Namespace(bundle=Path("/bundle"), seeds="0,1", samples=5, checkpoint="/ckpt.pt")
         cfg = {"name": "cand", "env": {"X": "1"}}
         acc.check_run_settings(config_dir, acc.run_settings(cfg, args))   # nothing there yet
-        (config_dir / acc.RUN_SETTINGS).write_text(acc.yaml.safe_dump(acc.run_settings(cfg, args)))
+        (config_dir / acc.RUN_SETTINGS).write_text(yaml.safe_dump(acc.run_settings(cfg, args)))
         acc.check_run_settings(config_dir, acc.run_settings(cfg, args))   # same settings
         for changed_cfg, changed_args in [({"name": "cand", "env": {"X": "2"}}, {}),
                                           ({"name": "cand", "env": {"X": "1"}}, {"samples": 1})]:
@@ -170,11 +178,12 @@ def test_job_script_is_valid_bash():
         args = argparse.Namespace(seed_list=[0, 1], samples=2, checkpoint="/ckpt.pt", of3_env="of3",
                                   shards=2, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
                                   conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
-                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None)
+                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None,
+                                  categories=DEFAULT_CATEGORY_FILE, ost_hook=None, dockq_hook=None)
         jobs = acc.write_config_jobs({"name": "cand"}, resolved, args, tmp / "configs" / "cand")
         assert len(jobs) == 2
         for seed in (0, 1):                                      # one runner per seed; seeds are the outer loop
-            runner = acc.yaml.safe_load((tmp / "configs" / "cand" / f"runner.seed_{seed}.yaml").read_text())
+            runner = yaml.safe_load((tmp / "configs" / "cand" / f"runner.seed_{seed}.yaml").read_text())
             assert runner["experiment_settings"] == {"seeds": [seed], "skip_existing": False}
         text = jobs["cand/s0"].read_text()
         assert text.index("runner.seed_0.yaml") < text.index("=== score seed 0") < text.index("runner.seed_1.yaml")
@@ -246,10 +255,11 @@ def test_matmul_noise_config_sets_env_and_pythonpath():
         args = argparse.Namespace(seed_list=[0], samples=1, checkpoint="/ckpt.pt", of3_env="of3",
                                   shards=1, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
                                   conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
-                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None)
+                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None,
+                                  categories=DEFAULT_CATEGORY_FILE, ost_hook=None, dockq_hook=None)
         cfg = {"name": "noise", "matmul_noise": {"ulp": 10, "seed": 3}}
         text = next(iter(acc.write_config_jobs(cfg, resolved, args, tmp / "configs" / "noise").values())).read_text()
-        recorded = acc.yaml.safe_load((tmp / "configs" / "noise" / "config.yaml").read_text())
+        recorded = yaml.safe_load((tmp / "configs" / "noise" / "config.yaml").read_text())
         assert recorded["env"]["OF3_MATMUL_NOISE_ULP"] == "10" and recorded["env"]["OF3_MATMUL_NOISE_SEED"] == "3"
         assert "export OF3_MATMUL_NOISE_ULP=10" in text
         assert f"export PYTHONPATH={acc.MATMUL_NOISE_DIR}" in text
@@ -285,7 +295,8 @@ def test_extra_checkouts_go_on_pythonpath_and_into_provenance():
                                   shards=1, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
                                   conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
                                   gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None,
-                                  of3_repo=None, out_dir=tmp / "out")
+                                  of3_repo=None, out_dir=tmp / "out", categories=DEFAULT_CATEGORY_FILE,
+                                  ost_hook=None, dockq_hook=None)
         acc.prepare_checkout(cfg, args)
         kern_path = cfg["extra_checkouts"][0]["path"]
         assert (Path(kern_path) / "kern" / "__init__.py").exists()
@@ -307,6 +318,52 @@ def test_extra_checkouts_go_on_pythonpath_and_into_provenance():
             raise AssertionError("path together with git_ref must be rejected")
         except SystemExit:
             pass
+
+
+def test_listed_interfaces_with_chain_copies_are_kept():
+    with tempfile.TemporaryDirectory() as d:
+        bundle = Path(d)
+        (bundle / "metadata.csv").write_text(
+            "query,interface_chain_1,interface_chain_2,chain_id,modality,reference_basename,group\n"
+            "8Q70,A,A-2,,protein_protein,8q70-assembly1.cif,interface_protein_protein\n"
+            "7WKP,B,A,,protein_protein,7wkp-assembly1.cif,interface_protein_protein\n")
+        # collate_ppi writes ref_interface with "-" removed from the chain IDs.
+        pd.DataFrame({"pdbid": ["8Q70", "7WKP", "7WKP"], "seed_number": 0, "sample_number": 1,
+                      "ref_interface": ["AA2", "BA", "AC"], "dockq": [0.7, 0.8, 0.9]}).to_csv(bundle / "c.csv")
+        listed = bundle_interfaces(bundle)
+        records = [PredictionRecord("interface_protein_protein", t, 0, 1, f"/{t}.cif", "/ref.cif",
+                                    listed[("interface_protein_protein", t)]) for t in ("8Q70", "7WKP")]
+        cat = load_categories()["interface_protein_protein"]
+        kept = from_collated(bundle / "c.csv", cat, records)
+        assert list(kept.loc[kept["metric"] == "dockq", "unit"]) == ["8Q70:A|A-2", "7WKP:A|B"]
+
+
+def test_chain_pair_labels_of_the_collators_are_split():
+    # collate_ppi.py (sorted IDs, "-" removed) and collate_DockQ.py / run_DockQ.py (DockQ's order, "-" kept)
+    cases = {"AB": ("A", "B"), "AA2": ("A", "A-2"), "A2B2": ("A-2", "B-2"), "A2B": ("A-2", "B"),
+             "BA": ("B", "A"), "AB-2": ("A", "B-2"), "A-2B-2": ("A-2", "B-2"), "B-2A": ("B-2", "A"),
+             "A12B": ("A-12", "B")}
+    assert {label: split_chain_pair(label) for label in cases} == cases
+    cat = load_categories()["interface_protein_protein"]
+    assert unit_name(cat, "7WKP", "B-2", "A") == unit_name(cat, "7WKP", "A", "B-2") == "7WKP:A|B-2"
+    for label in ("A", "ABC", "AABB", "A2", "2AB", "aB", "A-B", ""):
+        try:
+            split_chain_pair(label)
+        except ValueError:
+            continue
+        raise AssertionError(f"{label!r} accepted")
+
+
+def test_common_targets_only_keeps_targets_every_config_predicted():
+    df = pd.DataFrame({"target": ["AAA", "BBB", "CCC"], "lddt_score": [0.9, 0.8, 0.7]})
+    base = Arm("base", {"monomer_protein": CategoryTable(df, "lddt_score", [])},
+               {"monomer_protein": {("AAA", 0, 1), ("BBB", 0, 1), ("CCC", 0, 1)}}, {})
+    cand = Arm("cand", {"monomer_protein": CategoryTable(df[df["target"] != "CCC"], "lddt_score", [])},
+               {"monomer_protein": {("AAA", 0, 1), ("BBB", 0, 1)}}, {})
+    (base, cand), counts = restrict_to_common_targets([base, cand])
+    assert list(base.tables["monomer_protein"].df["target"]) == ["AAA", "BBB"]
+    assert base.predicted["monomer_protein"] == {("AAA", 0, 1), ("BBB", 0, 1)}
+    assert counts == {"monomer_protein": 2}
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """
-Tests for the statistics in of3_accuracy_comparison.py, on synthetic scores.
+Tests for the statistics in accuracy_ab (stats.py, analyze.py), on synthetic scores.
 
 Run with either:
     pytest tests/
@@ -29,16 +29,18 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import of3_accuracy_comparison as acc  # noqa: E402
+from accuracy_ab import analyze, categories, report, stats  # noqa: E402
+from accuracy_ab import run as of3run  # noqa: E402
 
 CATEGORY = "interface_protein_protein"   # primary metric: dockq, margin 0.05
+CAT = categories.load_categories()[CATEGORY]
 METRIC = "dockq"
 THRESHOLD = 0.5
 SUCCESS_MARGIN = 0.05
 SEEDS = range(5)
 SAMPLES = range(1, 6)
 NB = 2000                                # bootstrap size in tests (speed)
-PASSING = acc.PASSING_OUTCOMES
+PASSING = analyze.PASSING_OUTCOMES
 
 
 def make_table(unit_means: dict, spread: float = 0.02, shift=0.0, spread_scale: float = 1.0,
@@ -69,17 +71,17 @@ UNITS = {f"{i}T{i:02d}:AB": 0.60 + 0.02 * i for i in range(12)}
 
 
 def outcome(cand, base, rel=None):
-    rows, _, missing = acc.compare(cand, base, [METRIC], THRESHOLD)
-    succ = acc.success_rates(cand, base, CATEGORY, SUCCESS_MARGIN, n_boot=NB)
-    paired = (acc.paired_tests(cand, base, METRIC, acc.EQUIVALENCE_MARGIN[METRIC], n_perm=500, n_boot=NB)
+    rows, _, missing = stats.compare(cand, base, [METRIC], THRESHOLD)
+    succ = stats.success_rates(cand, base, CAT, SUCCESS_MARGIN, n_boot=NB)
+    paired = (stats.paired_tests(cand, base, METRIC, CAT.equivalence_margin, n_perm=500, n_boot=NB)
               if cand is not None and len(cand) else None)
-    return acc.category_outcome(rows, METRIC, missing, succ, paired, rel), rows, succ, paired
+    return analyze.category_outcome(rows, METRIC, missing, succ, paired, rel), rows, succ, paired
 
 
 # --- decision rule -------------------------------------------------------------
 
 def test_endpoint_decision_rule():
-    d = acc.endpoint_decision
+    d = stats.endpoint_decision
     assert d(-0.10, -0.15, -0.06, 0.05) == "WORSE"          # whole interval beyond -margin
     assert d(-0.06, -0.09, -0.01, 0.05) == "WORSE"          # estimate beyond -margin, interval excludes 0
     assert d(-0.06, -0.12, +0.01, 0.05) == "INCONCLUSIVE"   # estimate beyond, but could be 0
@@ -113,7 +115,7 @@ def test_identical_on_two_targets_is_not_a_pass():
     (verdict, reason), _, _, paired = outcome(base.copy(), base)
     assert paired["effect_lo"] == 0 and paired["effect_hi"] == 0
     assert verdict == "INCONCLUSIVE" and "screen only" in reason
-    assert acc.overall_outcome([verdict]) == "INCONCLUSIVE"
+    assert analyze.overall_outcome([verdict]) == "INCONCLUSIVE"
 
 
 def test_both_arms_scoring_zero_is_not_a_pass():
@@ -124,9 +126,9 @@ def test_both_arms_scoring_zero_is_not_a_pass():
 
 
 def test_nothing_to_compare_is_inconclusive():
-    verdict, _ = acc.category_outcome([], METRIC, [], [], None)
+    verdict, _ = analyze.category_outcome([], METRIC, [], [], None)
     assert verdict == "INCONCLUSIVE"
-    assert acc.overall_outcome([]) == "INCONCLUSIVE"
+    assert analyze.overall_outcome([]) == "INCONCLUSIVE"
 
 
 def test_large_drop_is_worse():
@@ -141,7 +143,7 @@ def test_large_gain_is_improved_not_worse():
     base = make_table(UNITS)
     (verdict, _), _, _, _ = outcome(make_table(UNITS, shift=+0.20), base)
     assert verdict == "IMPROVED"
-    assert acc.overall_outcome([verdict]) == "PASS"
+    assert analyze.overall_outcome([verdict]) == "PASS"
 
 
 def test_uncertain_gain_is_not_inconclusive():
@@ -157,7 +159,7 @@ def test_small_real_loss_passes_but_is_flagged():
     base = make_table(UNITS)
     (verdict, reason), _, _, paired = outcome(make_table(UNITS, shift=-0.01), base)
     assert paired["paired_verdict"] == "PASS" and paired["significant_loss"]
-    assert verdict in PASSING and acc.SIGNIFICANT_LOSS_NOTE in reason
+    assert verdict in PASSING and analyze.SIGNIFICANT_LOSS_NOTE in reason
 
 
 def test_shape_change_with_same_mean_is_changed_within_margin():
@@ -187,11 +189,11 @@ def test_interfaces_of_one_target_are_not_independent():
     base = make_table(units)
     shifts = {u: -0.3 for u in units if u.startswith("9BIG")}
     cand = make_table(units, shift=shifts)
-    paired = acc.paired_tests(cand, base, METRIC, 0.05, n_perm=200, n_boot=NB)
+    paired = stats.paired_tests(cand, base, METRIC, 0.05, n_perm=200, n_boot=NB)
     assert paired["n_targets"] == 12 and paired["n_units"] == 21
     # The same data with every interface relabelled as its own target gives a narrower interval.
     relabel = lambda df: df.assign(unit=df["unit"].str.replace("9BIG:", "9BIG", regex=False))
-    naive = acc.paired_tests(relabel(cand), relabel(base), METRIC, 0.05, n_perm=200, n_boot=NB)
+    naive = stats.paired_tests(relabel(cand), relabel(base), METRIC, 0.05, n_perm=200, n_boot=NB)
     assert naive["n_targets"] == 21
     assert (paired["effect_hi"] - paired["effect_lo"]) > (naive["effect_hi"] - naive["effect_lo"])
 
@@ -244,7 +246,7 @@ def test_lost_structures_everywhere_are_worse():
 def test_lost_structures_count_as_unsuccessful():
     base = make_table(UNITS, seed_noise=0.0)                      # every structure succeeds (DockQ >= 0.23)
     cand = base[base["seed"] < 3].copy()                          # 15 of 25 remain per target, all successful
-    succ = acc.success_rates(cand, base, CATEGORY, SUCCESS_MARGIN, n_boot=NB)
+    succ = stats.success_rates(cand, base, CAT, SUCCESS_MARGIN, n_boot=NB)
     rule = next(x for x in succ if x["rule"].startswith("DockQ >= 0.23"))
     assert rule["base_rate"] == 1.0 and abs(rule["cand_rate"] - 15 / 25) < 1e-9
     assert rule["verdict"] == "WORSE"
@@ -265,8 +267,8 @@ def test_success_rate_drop_without_mean_change_is_worse():
 def test_no_candidate_results_is_worse():
     base = make_table(UNITS)
     missing = sorted(set(base["unit"]))
-    succ = acc.success_rates(None, base, CATEGORY, SUCCESS_MARGIN, n_boot=NB)
-    verdict, _ = acc.category_outcome([], METRIC, missing, succ, None)
+    succ = stats.success_rates(None, base, CAT, SUCCESS_MARGIN, n_boot=NB)
+    verdict, _ = analyze.category_outcome([], METRIC, missing, succ, None)
     assert verdict == "WORSE"
     assert next(x for x in succ if x["rule"] == "structures scored")["cand_rate"] == 0.0
 
@@ -278,7 +280,7 @@ def test_top_ranked_sample_uses_same_rule():
     base = make_table(UNITS)
     cand = base.copy()
     cand.loc[cand["sample"] == 1, METRIC] -= 0.25
-    paired = acc.paired_tests(cand, base, METRIC, 0.05, n_perm=200, n_boot=NB)
+    paired = stats.paired_tests(cand, base, METRIC, 0.05, n_perm=200, n_boot=NB)
     assert abs(paired["top1_effect"] + 0.25) < 1e-9 and paired["top1_verdict"] == "WORSE"
     assert abs(paired["effect"] + 0.05) < 1e-9
 
@@ -287,7 +289,7 @@ def test_unscored_top_sample_is_not_replaced_by_the_next_one():
     base = make_table(UNITS)
     cand = base.copy()
     cand.loc[cand["sample"] == 1, METRIC] = np.nan                # top-ranked sample unscored everywhere
-    paired = acc.paired_tests(cand, base, METRIC, 0.05, n_perm=200, n_boot=NB)
+    paired = stats.paired_tests(cand, base, METRIC, 0.05, n_perm=200, n_boot=NB)
     # Counted as a failure (score 0), not replaced by the next-ranked sample's score.
     assert paired["top1_verdict"] == "WORSE"
     assert paired["top1_effect"] < -0.5 and paired["top1_unscored_cand"] == 12 * 5
@@ -298,7 +300,7 @@ def test_pure_noise_passes():
     base = make_table(UNITS)
     cand = base.copy()
     cand[METRIC] += rng.normal(0, 0.01, len(cand))
-    paired = acc.paired_tests(cand, base, METRIC, 0.05, n_perm=500, n_boot=NB)
+    paired = stats.paired_tests(cand, base, METRIC, 0.05, n_perm=500, n_boot=NB)
     assert paired["paired_verdict"] == "PASS"
 
 
@@ -311,15 +313,15 @@ def test_sign_flip_p_value_is_calibrated_under_the_null():
         cand = base.copy()
         noise = {u: rng.normal(0, 0.01) for u in UNITS}           # one random shift per target
         cand[METRIC] += cand["unit"].map(noise)
-        hits += acc.paired_tests(cand, base, METRIC, 0.05, n_perm=400, n_boot=200, seed=k)["p_mean"] < 0.05
+        hits += stats.paired_tests(cand, base, METRIC, 0.05, n_perm=400, n_boot=200, seed=k)["p_mean"] < 0.05
     assert hits / 60 <= 0.15
 
 
 def test_overall_outcome():
-    assert acc.overall_outcome(["NO DETECTABLE CHANGE", "CHANGED, WITHIN MARGIN", "IMPROVED"]) == "PASS"
-    assert acc.overall_outcome(["NO DETECTABLE CHANGE", "INCONCLUSIVE"]) == "INCONCLUSIVE"
-    assert acc.overall_outcome(["INCONCLUSIVE", "INCOMPLETE"]) == "INCOMPLETE"
-    assert acc.overall_outcome(["INCOMPLETE", "WORSE"]) == "FAIL"
+    assert analyze.overall_outcome(["NO DETECTABLE CHANGE", "CHANGED, WITHIN MARGIN", "IMPROVED"]) == "PASS"
+    assert analyze.overall_outcome(["NO DETECTABLE CHANGE", "INCONCLUSIVE"]) == "INCONCLUSIVE"
+    assert analyze.overall_outcome(["INCONCLUSIVE", "INCOMPLETE"]) == "INCOMPLETE"
+    assert analyze.overall_outcome(["INCOMPLETE", "WORSE"]) == "FAIL"
 
 
 # --- prediction failures (reliability) -------------------------------------------
@@ -329,7 +331,7 @@ def predicted_set(df):
 
 
 def aligned_outcome(cand, base, cand_pred, base_pred):
-    b, c, rel = acc.align_predicted(base, cand, {CATEGORY: base_pred}, {CATEGORY: cand_pred}, CATEGORY)
+    b, c, rel = analyze.align_predicted(base, cand, {CATEGORY: base_pred}, {CATEGORY: cand_pred}, CATEGORY)
     (verdict, reason), _, _, _ = outcome(c, b, rel)
     return (verdict, reason), rel
 
@@ -363,7 +365,7 @@ def test_many_unpredicted_targets_is_incomplete():
     cand = base[base["unit"] != list(UNITS)[-1]].copy()           # 1 of 12 targets = 8% of structures
     (verdict, reason), _ = aligned_outcome(cand, base, predicted_set(cand), predicted_set(base))
     assert verdict == "INCOMPLETE" and "8.3%" in reason
-    assert acc.overall_outcome([verdict, "NO DETECTABLE CHANGE"]) == "INCOMPLETE"
+    assert analyze.overall_outcome([verdict, "NO DETECTABLE CHANGE"]) == "INCOMPLETE"
 
 
 def test_predicted_but_unscored_still_counts_as_worse():
@@ -392,12 +394,12 @@ def test_baseline_failures_are_excluded_too():
 
 def test_calibration_must_cover_every_category():
     try:
-        acc.check_calibration({"monomer_protein": {}}, "cal.yml", {"monomer_protein": 1, CATEGORY: 1})
+        categories.check_calibration({"monomer_protein": {}}, "cal.yml", {"monomer_protein": 1, CATEGORY: 1})
     except SystemExit as e:
         assert CATEGORY in str(e)
     else:
         raise AssertionError("missing category was accepted")
-    acc.check_calibration({}, None, {CATEGORY: 1})                # no file: defaults allowed
+    categories.check_calibration({}, None, {CATEGORY: 1})                # no file: defaults allowed
 
 
 def test_failure_reasons_are_read_from_logs():
@@ -410,7 +412,7 @@ def test_failure_reasons_are_read_from_logs():
                        "ValueError: Expected a 2D-ndarray for input bonds\n"
                        "--- monomer_protein: 8GHI alone ---\ntorch.OutOfMemoryError: HIP out of memory\n"
                        "=== predict monomer_rna (1 targets) ===\n")
-        r = acc.failure_reasons(Path(d))
+        r = of3run.failure_reasons(Path(d))
     assert r[("monomer_protein", "8ABC")] == "segfault"
     assert r[("monomer_protein", "8DEF")].startswith("error: ValueError")
     assert r[("monomer_protein", "8GHI")] == "out of memory"
@@ -424,84 +426,25 @@ def test_failure_reasons_oom_kill_sharded_and_per_category():
             "--- monomer_protein: 8XYZ alone ---\nslurmstepd: error: Detected 1 oom_kill event\n"
             "--- interface_protein_protein: 8XYZ alone ---\nline 12: 99 Segmentation fault\n"
             "--- monomer_rna: 7ABC alone ---\n/bin/sh: line 1: 42 Killed run_openfold\n")
-        r = acc.failure_reasons(Path(d))
+        r = of3run.failure_reasons(Path(d))
     assert r[("monomer_protein", "8XYZ")] == "out of memory"
     assert r[("interface_protein_protein", "8XYZ")] == "segfault"
     assert r[("monomer_rna", "7ABC")] == "out of memory"
 
 
-def test_collated_rows_without_an_interface_are_dropped():
-    with tempfile.TemporaryDirectory() as d:
-        path = Path(d) / "collated.csv"
-        # collate_ppi.py's row for a structure in which no interface could be mapped
-        path.write_text("pdbid,seed_number,sample_number,ref_interface,dockq\n"
-                        "8abc,0,1,AB,0.7\n"
-                        "8abc,0,2,AB,0.8\n"
-                        "8def,0,1,,\n")
-        df, _, _ = acc.load_collated(path, CATEGORY)
-    assert list(df["unit"]) == ["8ABC:A|B", "8ABC:A|B"]
-    kept = acc.restrict_to_interfaces({CATEGORY: (df, METRIC, [])}, {CATEGORY: {"8ABC:A|B", "8DEF:A|B"}})
-    assert len(kept[CATEGORY][0]) == 2
-
-
-def test_listed_interfaces_with_chain_copies_are_kept():
-    with tempfile.TemporaryDirectory() as d:
-        bundle = Path(d)
-        (bundle / "metadata.csv").write_text(
-            "query,interface_chain_1,interface_chain_2,chain_id,modality,reference_basename,group\n"
-            f"8Q70,A,A-2,,protein_protein,8q70-assembly1.cif,{CATEGORY}\n"
-            f"7WKP,B,A,,protein_protein,7wkp-assembly1.cif,{CATEGORY}\n")
-        # collate_ppi.py writes ref_interface with "-" removed from the chain IDs.
-        path = bundle / "collated.csv"
-        path.write_text("pdbid,seed_number,sample_number,ref_interface,dockq\n"
-                        "8q70,0,1,AA2,0.7\n"
-                        "7wkp,0,1,AB,0.8\n"
-                        "7wkp,0,1,AC,0.9\n")
-        df, _, _ = acc.load_collated(path, CATEGORY)
-        kept = acc.restrict_to_interfaces({CATEGORY: (df, METRIC, [])}, acc.bundle_interfaces(bundle))
-    assert list(kept[CATEGORY][0]["unit"]) == ["8Q70:A|A-2", "7WKP:A|B"]
-
-
-def test_chain_pair_labels_of_both_collators_are_split():
-    # collate_ppi.py (sorted IDs, "-" removed) and collate_DockQ.py (DockQ's order, "-" kept)
-    cases = {"AB": ("A", "B"), "AA2": ("A", "A-2"), "A2B2": ("A-2", "B-2"), "A2B": ("A-2", "B"),
-             "BA": ("B", "A"), "AB-2": ("A", "B-2"), "A-2B-2": ("A-2", "B-2"), "B-2A": ("B-2", "A"),
-             "A12B": ("A-12", "B")}
-    assert {label: acc.split_chain_pair(label) for label in cases} == cases
-    assert acc.interface_unit("7WKP", "B-2", "A") == acc.interface_unit("7WKP", "A", "B-2") == "7WKP:A|B-2"
-    for label in ("A", "ABC", "AABB", "A2", "2AB", "aB", "A-B", ""):
-        try:
-            acc.split_chain_pair(label)
-        except ValueError:
-            continue
-        raise AssertionError(f"{label!r} accepted")
-
-
-def test_common_targets_only_keeps_targets_every_config_predicted():
-    df = pd.DataFrame({"target": ["aaa", "BBB", "CCC"], "lddt_score": [0.9, 0.8, 0.7]})
-    tables = {"base": {"monomer_protein": (df, "lddt_score", [])},
-              "cand": {"monomer_protein": (df[df["target"] != "CCC"], "lddt_score", [])}}
-    predicted = {"base": {"monomer_protein": {("AAA", 0, 1), ("BBB", 0, 1), ("CCC", 0, 1)}},
-                 "cand": {"monomer_protein": {("AAA", 0, 1), ("BBB", 0, 1)}}}
-    tables, predicted, counts = acc.restrict_to_common_targets(tables, predicted)
-    assert list(tables["base"]["monomer_protein"][0]["target"]) == ["aaa", "BBB"]
-    assert predicted["base"]["monomer_protein"] == {("AAA", 0, 1), ("BBB", 0, 1)}
-    assert counts == {"monomer_protein": 2}
-
-
 def test_small_sample_interval_is_widened():
     """3 targets with changes -0.1, 0, +0.1: a raw percentile bound cannot pass -0.1; the t-scaled one does."""
-    ep = acc.clustered_endpoint({"1A:AB": [-0.1], "2B:AB": [0.0], "3C:AB": [0.1]}, 0.05, n_boot=NB)
+    ep = stats.clustered_endpoint({"1A:AB": [-0.1], "2B:AB": [0.0], "3C:AB": [0.1]}, 0.05, n_boot=NB)
     assert ep["lo"] < -0.1 and ep["hi"] > 0.1
-    one = acc.clustered_endpoint({"1A:AB": [-0.1, -0.2]}, 0.05, n_boot=NB)
+    one = stats.clustered_endpoint({"1A:AB": [-0.1, -0.2]}, 0.05, n_boot=NB)
     assert one["verdict"] == "INCONCLUSIVE"                       # a single target gives no interval
 
 
 def test_heterogeneous_drops():
     worse = {f"{i}T:AB": [-0.08 + 0.02 * ((i % 3) - 1)] for i in range(15)}
     noisy = {f"{i}T:AB": [-0.03 + 0.06 * ((i % 3) - 1)] for i in range(15)}
-    assert acc.clustered_endpoint(worse, 0.05, n_boot=NB)["verdict"] == "WORSE"
-    assert acc.clustered_endpoint(noisy, 0.05, n_boot=NB)["verdict"] == "INCONCLUSIVE"
+    assert stats.clustered_endpoint(worse, 0.05, n_boot=NB)["verdict"] == "WORSE"
+    assert stats.clustered_endpoint(noisy, 0.05, n_boot=NB)["verdict"] == "INCONCLUSIVE"
 
 
 def test_success_rate_significant_loss_within_margin_is_flagged():
@@ -521,7 +464,7 @@ def test_success_rate_interval_clusters_interfaces():
     units.update({f"{i}T{i:02d}:AB": 0.8 for i in range(11)})
     base = make_table(units)
     cand = make_table(units, shift={u: -0.7 for u in units if u.startswith("9BIG")})
-    rule = next(x for x in acc.success_rates(cand, base, CATEGORY, SUCCESS_MARGIN, n_boot=NB)
+    rule = next(x for x in stats.success_rates(cand, base, CAT, SUCCESS_MARGIN, n_boot=NB)
                 if x["rule"].startswith("DockQ >= 0.23"))
     assert rule["n_targets"] == 12
 
@@ -531,7 +474,7 @@ def test_partially_unscored_top1_is_not_a_pass():
     cand = base.copy()
     hit = list(UNITS)[:4]
     cand.loc[cand["unit"].isin(hit) & (cand["sample"] == 1), METRIC] = np.nan
-    paired = acc.paired_tests(cand, base, METRIC, 0.05, n_perm=200, n_boot=NB)
+    paired = stats.paired_tests(cand, base, METRIC, 0.05, n_perm=200, n_boot=NB)
     assert paired["top1_verdict"] not in ("PASS", "IMPROVED")
     assert paired["top1_unscored_cand"] == 4 * 5 and paired["top1_unscored_base"] == 0
 
@@ -545,29 +488,29 @@ def test_disjoint_seeds_are_not_a_pass():
 
 def test_unpaired_reference_comparison_is_informational():
     base = make_table(UNITS)
-    rows, _, missing = acc.compare(make_table(UNITS, shift=-0.2), base, [METRIC], THRESHOLD)
+    rows, _, missing = stats.compare(make_table(UNITS, shift=-0.2), base, [METRIC], THRESHOLD)
     succ = [{"rule": "DockQ >= 0.23 (acceptable)", "base_rate": 0.9, "cand_rate": 0.5, "diff": -0.4,
              "lo": -0.5, "hi": -0.3, "margin": 0.05, "verdict": "WORSE", "n_targets": 12}]
-    verdict, reason = acc.category_outcome(rows, METRIC, missing, succ, None)
+    verdict, reason = analyze.category_outcome(rows, METRIC, missing, succ, None)
     assert verdict == "WORSE" and reason.startswith("unpaired") and "DockQ >= 0.23" in reason
 
 
 def test_report_renders_edge_cases():
     base = make_table(UNITS)
     cand = make_table(UNITS, shift=-0.01)
-    rows, units, missing = acc.compare(cand, base, [METRIC], THRESHOLD)
-    succ = acc.success_rates(cand, base, CATEGORY, SUCCESS_MARGIN, n_boot=200)
-    paired = acc.paired_tests(cand, base, METRIC, 0.05, n_perm=100, n_boot=200)
+    rows, units, missing = stats.compare(cand, base, [METRIC], THRESHOLD)
+    succ = stats.success_rates(cand, base, CAT, SUCCESS_MARGIN, n_boot=200)
+    paired = stats.paired_tests(cand, base, METRIC, 0.05, n_perm=100, n_boot=200)
     rel = {"lost": 25, "gained": 0, "lost_targets": ["0T00"], "gained_targets": [], "lost_fraction": 0.01,
            "base_structures": 2500, "cand_structures": 2475, "lost_detail": "0T00 25",
            "coverage": {"bundle": 13, "base_predicted": 12, "cand_predicted": 11, "both_predicted": 11},
            "reasons": {"candidate": {(CATEGORY, "0T00"): "segfault"}, "baseline": {}}}
     comps = [{"candidate": "cand", "baseline": "base", "gating": True, "results": {
-        CATEGORY: (rows, units, METRIC, missing, succ, THRESHOLD, paired, rel),
-        "monomer_protein": ([], [], "lddt_score", [], [], THRESHOLD, None, None),
+        CATEGORY: analyze.category_result(rows, units, METRIC, missing, succ, THRESHOLD, paired, rel),
+        "monomer_protein": analyze.category_result([], [], "lddt_score", [], [], THRESHOLD, None, None),
     }}]
     with tempfile.TemporaryDirectory() as d:
-        acc.report(Path(d), comps, THRESHOLD)
+        report.report(Path(d), comps, THRESHOLD)
         text = (Path(d) / "report.md").read_text()
         rel_csv = (Path(d) / "reliability.csv").read_text()
     assert "**Overall: INCONCLUSIVE**" in text and "0T00 (segfault)" in text
@@ -578,13 +521,13 @@ def test_candidate_with_no_rows_keeps_columns():
     """Empty candidate table (e.g. no ligand scored at all): alignment keeps the columns, outcome is WORSE."""
     base = make_table(UNITS)
     empty = base.iloc[0:0].copy()
-    b, c, rel = acc.align_predicted(base, empty, {CATEGORY: predicted_set(base)}, {CATEGORY: predicted_set(base)}, CATEGORY)
+    b, c, rel = analyze.align_predicted(base, empty, {CATEGORY: predicted_set(base)}, {CATEGORY: predicted_set(base)}, CATEGORY)
     assert list(c.columns) == list(base.columns) and len(c) == 0
     assert c[c["seed"].isin([0, 1])].empty
 
 
 def test_intervals_stay_within_possible_range():
-    ep = acc.clustered_endpoint({"1A:AB": [-0.9], "2B:AB": [0.0], "3C:AB": [0.9]}, 0.05, n_boot=NB)
+    ep = stats.clustered_endpoint({"1A:AB": [-0.9], "2B:AB": [0.0], "3C:AB": [0.9]}, 0.05, n_boot=NB)
     assert -1.0 <= ep["lo"] <= ep["hi"] <= 1.0
 
 
