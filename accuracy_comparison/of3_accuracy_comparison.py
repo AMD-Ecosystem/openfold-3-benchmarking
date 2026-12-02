@@ -183,7 +183,9 @@ def scores_from_collated(config_dir: Path, categories: Categories, records: list
     rest = [failure_row(r.category, r.target, r.seed, r.sample, SCORE if r.predicted else PREDICT,
                         "no collated results" if r.predicted else r.failure)
             for r in records if r.category not in have]
-    return pd.concat([*parts, pd.DataFrame(rest, columns=SCORE_COLUMNS)], ignore_index=True)
+    if rest:
+        parts.append(pd.DataFrame(rest, columns=SCORE_COLUMNS))
+    return pd.concat(parts, ignore_index=True)
 
 
 def load_config_arm(out_dir: Path, name: str, categories: Categories, bundle: Path, samples: int) -> Arm:
