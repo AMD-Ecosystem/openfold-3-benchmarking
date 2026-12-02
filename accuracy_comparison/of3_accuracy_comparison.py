@@ -95,8 +95,8 @@ from accuracy_ab.categories import (DEFAULT_CATEGORY_FILE, Categories, check_cal
                                     load_categories, with_calibration, with_overrides)
 from accuracy_ab.envhook import EnvHook
 from accuracy_ab.report import report
-from accuracy_ab.schemas import (PREDICT, SCORE, SCORE_COLUMNS, PredictionRecord, failure_row, read_score_table, write_manifest,
-                                 write_score_table)
+from accuracy_ab.schemas import (PREDICT, SCORE, SCORE_COLUMNS, PredictionRecord, failure_row, read_score_table,
+                                 write_manifest, write_score_table)
 from accuracy_ab.score import ScoreSettings, collate, from_collated, run_scorers, unit_name
 from accuracy_ab.sensitivity import sensitivity
 

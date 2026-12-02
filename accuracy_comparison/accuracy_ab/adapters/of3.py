@@ -71,7 +71,8 @@ def of3_manifest(pred_root: Path, reference_of: Callable[[str], Path] | None = N
         conf = _confidences(model)
         records.append(PredictionRecord(
             category=cat, target=target, seed=seed, sample=sample, model_path=str(model),
-            reference_path=str(reference_of(target)) if reference_of else "", interfaces=interfaces.get((cat, target.upper()), ""),
+            reference_path=str(reference_of(target)) if reference_of else "",
+            interfaces=interfaces.get((cat, target.upper()), ""),
             ranking_score=conf["sample_ranking_score"], ptm=conf["ptm"], iptm=conf.get("iptm"),
         ))
     if expected is not None:
