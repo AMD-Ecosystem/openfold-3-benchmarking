@@ -702,14 +702,6 @@ def compare(cand, base, metrics, threshold):
     return rows, unit_rows, missing
 
 
-def _scored_keys(df, unit: str, metric: str) -> set:
-    """(seed, sample) of the structures of `unit` that have a value for `metric`."""
-    if df is None or metric not in df.columns:
-        return set()
-    d = df[(df["unit"] == unit) & df[metric].notna()]
-    return set(zip(d["seed"], d["sample"]))
-
-
 # Minimum number of distinct targets compared in a category before it can pass.
 # With fewer, a bootstrap interval is unreliable (and identical results on two or
 # three targets would otherwise look like a confident pass), so the category is
