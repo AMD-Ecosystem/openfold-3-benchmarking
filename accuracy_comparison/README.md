@@ -99,6 +99,12 @@ Useful options:
   predictions; results are collated when all shards are done. If some shards
   fail or time out, re-run the same command with `--reuse-existing` to run
   only those.
+- An interrupted or preempted job can be resumed by re-running the same
+  command into the same `--out-dir`: predictions are kept per target and seed,
+  and only the (target, seed) pairs with missing samples are predicted again.
+  A config whose settings (its config file, `--seeds`, `--samples`, the
+  bundle or checkpoint) differ from those of the results already in
+  `--out-dir` is refused.
 - `--seeds 0,1,2,3,4 --samples 5` - defaults (25 structures per target).
 - `--calibration calibration/FoldBench-no-ligand.yml` (or `calibration/FB-mini.yml`) - per-category thresholds and margins (see calibration below).
 - `--threshold 0.25`, `--success-margin 0.05` - defaults used without a calibration file.
@@ -324,7 +330,8 @@ python3 of3_accuracy_comparison.py sensitivity --out-dir runs/sensitivity --bund
   --calibration calibration.yml
 ```
 
-`--reuse-existing` skips configs that already have results in `--out-dir`. The
+`--reuse-existing` skips configs whose earlier run in `--out-dir` finished
+(their job wrote `configs/<name>/DONE`). The
 `sensitivity` command computes every statistic on all seeds and on every
 3-seed subset, and writes `sensitivity.md` (detection rate by size of the true
 change, and false alarms on the harmless changes), `sensitivity.csv`,

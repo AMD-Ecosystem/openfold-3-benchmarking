@@ -303,6 +303,32 @@ def prepare_checkout(cfg: dict, args) -> None:
     print(f"[checkout] config '{cfg['name']}': {ref} -> {commit[:12]} at {dest}")
 
 
+RUN_SETTINGS = "run_settings.yaml"
+
+
+def run_settings(cfg: dict, args) -> dict:
+    """The config as given plus the run options that decide what each target's predictions are."""
+    return {"config": copy.deepcopy(cfg), "bundle": str(args.bundle), "seeds": args.seeds,
+            "samples": args.samples, "checkpoint": args.checkpoint}
+
+
+def check_run_settings(config_dir: Path, settings: dict) -> None:
+    """
+    Refuse to run a config into a directory with results made with other settings:
+    finished predictions there are kept (see pending) and finished configs are
+    reused (--reuse-existing), so they would be mixed with or stand in for the
+    new ones.
+    """
+    path = config_dir / RUN_SETTINGS
+    if not path.exists():
+        return
+    old = yaml.safe_load(path.read_text())
+    changed = sorted(k for k in old.keys() | settings.keys() if old.get(k) != settings.get(k))
+    if changed:
+        raise SystemExit(f"[run] {config_dir} has results from a run with different {', '.join(changed)} "
+                         f"(see {path}). Use another --out-dir, or remove {config_dir} to start it again.")
+
+
 def query_size(q: dict) -> int:
     """Rough cost of a query: residues/nucleotides/atoms over all chain copies."""
     n = 0
@@ -345,8 +371,17 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
     if isinstance(seeds, str):
         seeds = [int(x) for x in seeds.split(",") if x.strip()]
     runner.setdefault("experiment_settings", {})["seeds"] = list(seeds)
-    runner_path = config_dir / "runner.yaml"
-    runner_path.write_text(yaml.safe_dump(runner, sort_keys=False))
+    # pending() decides what to run; OF3's own check would skip a target as soon
+    # as all its seeds exist in its output dir.
+    runner["experiment_settings"]["skip_existing"] = False
+    (config_dir / "runner.yaml").write_text(yaml.safe_dump(runner, sort_keys=False))
+    # Inference runs one seed at a time (see the predict loop below). OF3 takes
+    # the seeds from the runner yaml, not the query file, so each seed gets one.
+    seed_runners = {}
+    for seed in seeds:
+        seed_runners[seed] = config_dir / f"runner.seed_{seed}.yaml"
+        seed_runners[seed].write_text(yaml.safe_dump(
+            deep_merge(runner, {"experiment_settings": {"seeds": [seed]}}), sort_keys=False))
     (config_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
 
     ckpt = cfg.get("checkpoint") or args.checkpoint
@@ -375,43 +410,50 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
                 continue
         predict_lines = []
         tool = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))}"
-        expected = len(seeds) * args.samples
-        for cat, names in sorted(group.items()):
-            qpath = inputs / f"query_{cat}.json"
-            qpath.write_text(json.dumps({"seeds": list(seeds),
-                                         "queries": {n: all_queries[cat][n] for n in names}}, indent=1))
-            pending = f"{tool} pending --query-json {qpath} --pred-dir {pred_root}/{cat} --expected {expected}"
-            predict = (f"run_openfold predict --runner_yaml {runner_path} --inference_ckpt_path {ckpt} "
-                       f"--output_dir {pred_root}/{cat} --num_diffusion_samples {args.samples} "
-                       f"--use_msa_server=False --cluster_environment local")
-            # A crash (e.g. a segfault on one large target) ends the whole predict call and
-            # loses the targets after it. So: run the unfinished targets, retry the ones
-            # still unfinished, then run any left one at a time. Already finished targets
-            # (all seeds x samples written) are never re-run, which also makes re-running
-            # a failed shard cheap.
-            predict_lines.append(textwrap.dedent(f"""\
-                echo "=== predict {cat} ({len(names)} targets) ==="
-                for attempt in 1 2; do
-                  {pending} --out {inputs}/pending_{cat}.json || break
-                  echo "--- {cat}: attempt $attempt ---"
-                  {predict} --query_json {inputs}/pending_{cat}.json || echo "predict exited with $? (attempt $attempt)"
-                done
-                for name in $({pending} --list); do
-                  echo "--- {cat}: $name alone ---"
-                  {pending} --only "$name" --out {inputs}/one_{cat}.json && \\
-                    {predict} --query_json {inputs}/one_{cat}.json || echo "predict exited with $? ($name)"
-                done
-                LEFT=$({pending} --list | tr '\\n' ' ')
-                if [ -n "$LEFT" ]; then echo "UNPREDICTED {cat}: $LEFT" | tee -a {work}/unpredicted.txt; FAILED="$FAILED {cat}"; fi
-                """))
-
         score_cmd = (
-            f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} score "
-            f"--config-dir {config_dir} --pred-root {pred_root} --phase {'run' if sharded else 'all'} "
+            f"{tool} score --config-dir {config_dir} --pred-root {pred_root} "
             f"--tag {tag or 'main'} --bundle {args.bundle} --bench-repo {args.bench_repo} "
             f"--conda-sh {args.conda_sh} --ost-env {args.ost_env} --of3-env {env} "
             f"--workers {args.workers} --name {shlex.quote(cfg['name'])}"
         )
+        for cat, names in sorted(group.items()):
+            (inputs / f"query_{cat}.json").write_text(json.dumps(
+                {"seeds": list(seeds), "queries": {n: all_queries[cat][n] for n in names}}, indent=1))
+        # Seeds are the outer loop, so a job stopped partway (preemption, time limit)
+        # leaves the first seeds done and scored for every target. OF3 writes into
+        # staging/; pending moves each finished (target, seed) folder from there into
+        # predictions/ with a rename, so scoring never sees a partly written one.
+        for seed in seeds:
+            for cat, names in sorted(group.items()):
+                staging = work / "staging" / f"seed_{seed}" / cat
+                pending = (f"{tool} pending --query-json {inputs}/query_{cat}.json --pred-dir {pred_root}/{cat} "
+                           f"--samples {args.samples} --seed {seed} --staging {staging}")
+                predict = (f"run_openfold predict --runner_yaml {seed_runners[seed]} --inference_ckpt_path {ckpt} "
+                           f"--output_dir {staging} --num_diffusion_samples {args.samples} "
+                           f"--use_msa_server=False --cluster_environment local")
+                # A crash (e.g. a segfault on one large target) ends the whole predict call and
+                # loses the targets after it. So: run the unfinished targets, retry the ones
+                # still unfinished, then run any left one at a time. Finished (target, seed)
+                # pairs are never re-run, which also makes re-running a failed or preempted
+                # shard cheap.
+                predict_lines.append(textwrap.dedent(f"""\
+                    echo "=== predict {cat} seed {seed} ({len(names)} targets) ==="
+                    for attempt in 1 2; do
+                      {pending} --out {inputs}/pending_{cat}.json || break
+                      echo "--- {cat}: attempt $attempt ---"
+                      {predict} --query_json {inputs}/pending_{cat}.json || echo "predict exited with $? (attempt $attempt)"
+                    done
+                    for name in $({pending} --list); do
+                      echo "--- {cat}: $name alone ---"
+                      {pending} --only "$name" --out {inputs}/one_{cat}.json && \\
+                        {predict} --query_json {inputs}/one_{cat}.json || echo "predict exited with $? ($name)"
+                    done
+                    LEFT=$({pending} --list | tr '\\n' ' ')
+                    if [ -n "$LEFT" ]; then echo "UNPREDICTED {cat} seed {seed}: $LEFT" | tee -a {work}/unpredicted.txt; FAILED="$FAILED {cat}"; fi
+                    """))
+            predict_lines.append(f"echo '=== score seed {seed} ==='\n"
+                                 f"{score_cmd} --phase run || echo \"scoring exited with $?\"\n")
+        score_cmd += f" --phase {'run' if sharded else 'all'}"
         log_name = f"job.{tag}.%j.out" if sharded else "job.%j.out"
         script = "\n".join([
             "#!/usr/bin/env bash",
@@ -440,15 +482,15 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
             f"git status --porcelain 2>/dev/null | sed 's/^/OF3_DIRTY /'; "
             f"git diff HEAD 2>/dev/null > {work}/provenance.diff) | tee -a {work}/provenance.txt",
             *([f"cp {work}/provenance.txt {work}/provenance.diff {config_dir}/"] if sharded else []),
-            f"rm -f {work}/unpredicted.txt   # rewritten below for targets that still fail",
+            f"rm -f {work}/unpredicted.txt {work}/DONE   # rewritten below",
             'FAILED=""',
             *predict_lines,
             "echo '=== score ==='",
             score_cmd,
             'SCORE_RC=$?',
             # Targets that still fail after the retries (listed in unpredicted.txt) are a
-            # property of the code under test, not of the job; the shard counts as done.
-            *([f'if [ $SCORE_RC -eq 0 ]; then touch {work}/DONE; fi'] if sharded else []),
+            # property of the code under test, not of the job; the job counts as done.
+            f'if [ $SCORE_RC -eq 0 ]; then touch {work}/DONE; fi',
             'if [ -n "$FAILED" ]; then echo "UNPREDICTED_TARGETS_IN:$FAILED"; fi',
             'exit $SCORE_RC',
             "",
@@ -1856,24 +1898,56 @@ def calibrate(args) -> int:
     return 0
 
 
-def finished_targets(pred_dir: Path, expected: int) -> set[str]:
-    """Targets with all `expected` structures (seeds x samples) written."""
-    done = set()
-    if pred_dir.exists():
-        for q in pred_dir.iterdir():
-            if q.is_dir() and sum(1 for _ in q.glob("seed_*/*_model.cif")) >= expected:
-                done.add(q.name)
-    return done
+def seed_finished(pred_dir: Path, name: str, seed: int, samples: int) -> bool:
+    """
+    Whether every sample of (target, seed) is written. OF3 writes each sample's
+    aggregated confidences after its structure, so a parseable aggregated file
+    means the structure file is complete too (a job killed mid-write leaves the
+    pair unfinished).
+    """
+    seed_dir = pred_dir / name / f"seed_{seed}"
+    for s in range(1, samples + 1):
+        prefix = seed_dir / f"{name}_seed_{seed}_sample_{s}"
+        agg = Path(f"{prefix}_confidences_aggregated.json")
+        if not (Path(f"{prefix}_model.cif").exists() and agg.exists()):
+            return False
+        try:
+            json.loads(agg.read_text())
+        except json.JSONDecodeError:
+            return False
+    return True
+
+
+def promote_finished(staging: Path, pred_dir: Path, seed: int, samples: int) -> None:
+    """
+    Move each finished <target>/seed_<seed> folder from OF3's output dir `staging`
+    into `pred_dir` with a rename, so `pred_dir` (which scoring reads) only ever
+    holds complete (target, seed) folders.
+    """
+    if not staging.exists():
+        return
+    for q in sorted(p for p in staging.iterdir() if p.is_dir()):
+        src = q / f"seed_{seed}"
+        if not src.is_dir() or not seed_finished(staging, q.name, seed, samples):
+            continue
+        dest = pred_dir / q.name / f"seed_{seed}"
+        if dest.exists():
+            raise SystemExit(f"[pending] {dest} exists; not replacing it with {src}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, dest)
 
 
 def pending(args) -> int:
     """
-    (internal) Targets of a query file that are not finished yet. Writes them as a
-    query file (--out), or prints their names (--list). Exit code 3 if none.
+    (internal) Targets of a query file whose --seed is not finished yet, so an
+    interrupted job resumes without redoing finished (target, seed) pairs. First
+    promotes finished folders from --staging (see promote_finished). Prints the
+    targets (--list), or writes them as a query file (--out). Exit code 3 if none.
     """
+    if args.staging:
+        promote_finished(Path(args.staging), Path(args.pred_dir), args.seed, args.samples)
     q = json.loads(Path(args.query_json).read_text())
-    done = finished_targets(Path(args.pred_dir), args.expected)
-    names = [n for n in q["queries"] if n not in done]
+    names = [n for n in q["queries"] if not seed_finished(Path(args.pred_dir), n, args.seed, args.samples)]
     if args.only:
         names = [n for n in names if n == args.only]
     if not names:
@@ -1881,7 +1955,9 @@ def pending(args) -> int:
     if args.list:
         print("\n".join(names))
     if args.out:
-        Path(args.out).write_text(json.dumps({**q, "queries": {n: q["queries"][n] for n in names}}, indent=1))
+        # OF3 takes the seeds from the runner yaml; these are informational.
+        Path(args.out).write_text(json.dumps(
+            {**q, "seeds": [args.seed], "queries": {n: q["queries"][n] for n in names}}, indent=1))
     return 0
 
 
@@ -2112,7 +2188,7 @@ def main() -> int:
                    help="With --reuse-existing: also re-run shards whose targets did not all finish "
                         "(only the unfinished targets are predicted again).")
     r.add_argument("--reuse-existing", action="store_true",
-                   help="Do not re-run configs that already have scored results in --out-dir "
+                   help="Do not re-run configs whose earlier run in --out-dir finished "
                         "(e.g. to add candidates to an earlier run against the same baseline).")
     r.add_argument("--strict", action="store_true", help="Exit 1 unless the overall verdict is PASS (also on INCONCLUSIVE or INCOMPLETE).")
 
@@ -2140,7 +2216,9 @@ def main() -> int:
     pq = sub.add_parser("pending", help="(internal) list or write a config's unfinished targets.")
     pq.add_argument("--query-json", required=True)
     pq.add_argument("--pred-dir", required=True)
-    pq.add_argument("--expected", type=int, required=True, help="Structures per finished target (seeds x samples).")
+    pq.add_argument("--samples", type=int, required=True, help="Diffusion samples per (target, seed).")
+    pq.add_argument("--seed", type=int, required=True)
+    pq.add_argument("--staging", default=None, help="OF3 output dir to promote finished seed folders from.")
     pq.add_argument("--out", default=None)
     pq.add_argument("--list", action="store_true")
     pq.add_argument("--only", default=None)
@@ -2177,13 +2255,18 @@ def main() -> int:
         names = [a["name"] for a in cfgs]
         if len(set(names)) != len(names):
             raise SystemExit("Config names must be unique.")
+        settings = {a["name"]: run_settings(a, args) for a in cfgs}
+        for a in cfgs:
+            check_run_settings(args.out_dir / "configs" / a["name"], settings[a["name"]])
         if args.reuse_existing:
-            done = [a for a in cfgs if any((args.out_dir / "configs" / a["name"] / "collated").glob("*.csv"))
-                    and not (args.out_dir / "configs" / a["name"] / "shards").exists()]
+            done = [a for a in cfgs if (args.out_dir / "configs" / a["name"] / "DONE").exists()]
             for a in done:
                 print(f"[run] reusing existing results for '{a['name']}' (configs/{a['name']}/collated)")
             cfgs = [a for a in cfgs if a not in done]
         for a in cfgs:
+            config_dir = args.out_dir / "configs" / a["name"]
+            config_dir.mkdir(parents=True, exist_ok=True)
+            (config_dir / RUN_SETTINGS).write_text(yaml.safe_dump(settings[a["name"]], sort_keys=False))
             prepare_checkout(a, args)
         resolved = resolve_bundle(args.bundle, args.targets, args.seed_list, args.out_dir,
                                   args.per_category, args.sample_seed)

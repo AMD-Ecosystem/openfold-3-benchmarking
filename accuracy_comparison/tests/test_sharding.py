@@ -105,29 +105,59 @@ def test_per_category_sampling_is_reproducible_and_capped():
         assert targets[0] == "category,query" and len(targets) == 26
 
 
-def test_pending_lists_only_unfinished_targets():
+def write_sample(pred: Path, name: str, seed: int, sample: int, agg: str = "{}") -> None:
+    seed_dir = pred / name / f"seed_{seed}"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    prefix = seed_dir / f"{name}_seed_{seed}_sample_{sample}"
+    Path(f"{prefix}_model.cif").write_text("x")
+    Path(f"{prefix}_confidences_aggregated.json").write_text(agg)
+
+
+def test_pending_resumes_per_target_and_seed():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        q = {"seeds": [0, 1], "queries": {"AAA": {"chains": []}, "BBB": {"chains": []}, "CCC": {"chains": []}}}
+        q = {"seeds": [0, 1], "queries": {n: {"chains": []} for n in ["AAA", "BBB", "CCC", "DDD"]}}
         (tmp / "q.json").write_text(json.dumps(q))
-        pred = tmp / "pred"
-        for name, n_models in [("AAA", 4), ("BBB", 2)]:        # AAA finished (2 seeds x 2 samples), BBB partial
-            for k in range(n_models):
-                seed_dir = pred / name / f"seed_{k // 2}"
-                seed_dir.mkdir(parents=True, exist_ok=True)
-                (seed_dir / f"{name}_seed_{k // 2}_sample_{k % 2 + 1}_model.cif").write_text("x")
-        assert acc.finished_targets(pred, 4) == {"AAA"}
+        pred, stage = tmp / "pred", tmp / "staging"
+        for sample in (1, 2):                                    # AAA seed 0 finished earlier
+            write_sample(pred, "AAA", 0, sample)
+        write_sample(stage, "BBB", 0, 1)                         # BBB seed 0 finished in staging
+        write_sample(stage, "BBB", 0, 2)
+        write_sample(stage, "DDD", 0, 1)                         # DDD seed 0 killed while writing sample 2
+        write_sample(stage, "DDD", 0, 2, agg='{"avg_pl')
 
         class A:  # minimal argparse stand-in
-            query_json, pred_dir, expected, out, list, only = str(tmp / "q.json"), str(pred), 4, str(tmp / "o.json"), False, None
+            query_json, pred_dir, samples, seed, staging = str(tmp / "q.json"), str(pred), 2, 0, str(stage)
+            out, list, only = str(tmp / "o.json"), False, None
         assert acc.pending(A) == 0
-        assert sorted(json.loads((tmp / "o.json").read_text())["queries"]) == ["BBB", "CCC"]
-        assert json.loads((tmp / "o.json").read_text())["seeds"] == [0, 1]
-        A.only = "CCC"
+        assert (pred / "BBB" / "seed_0").is_dir() and not (stage / "BBB" / "seed_0").exists()   # promoted
+        assert not (pred / "DDD").exists()                                                         # not complete
+        written = json.loads((tmp / "o.json").read_text())
+        assert written["seeds"] == [0] and sorted(written["queries"]) == ["CCC", "DDD"]
+        A.seed = 1                                               # seed 1 not started for any target
         assert acc.pending(A) == 0
-        assert list(json.loads((tmp / "o.json").read_text())["queries"]) == ["CCC"]
-        A.only = "AAA"                                           # finished: nothing to do
+        assert sorted(json.loads((tmp / "o.json").read_text())["queries"]) == ["AAA", "BBB", "CCC", "DDD"]
+        A.seed, A.only = 0, "AAA"                                # finished: nothing to do
         assert acc.pending(A) == 3
+
+
+def test_results_from_other_settings_are_refused():
+    import argparse
+    with tempfile.TemporaryDirectory() as d:
+        config_dir = Path(d)
+        args = argparse.Namespace(bundle=Path("/bundle"), seeds="0,1", samples=5, checkpoint="/ckpt.pt")
+        cfg = {"name": "cand", "env": {"X": "1"}}
+        acc.check_run_settings(config_dir, acc.run_settings(cfg, args))   # nothing there yet
+        (config_dir / acc.RUN_SETTINGS).write_text(acc.yaml.safe_dump(acc.run_settings(cfg, args)))
+        acc.check_run_settings(config_dir, acc.run_settings(cfg, args))   # same settings
+        for changed_cfg, changed_args in [({"name": "cand", "env": {"X": "2"}}, {}),
+                                          ({"name": "cand", "env": {"X": "1"}}, {"samples": 1})]:
+            try:
+                acc.check_run_settings(config_dir, acc.run_settings(
+                    changed_cfg, argparse.Namespace(**{**vars(args), **changed_args})))
+                raise AssertionError("results from other settings must be refused")
+            except SystemExit as e:
+                assert "different" in str(e)
 
 
 def test_job_script_is_valid_bash():
@@ -143,6 +173,11 @@ def test_job_script_is_valid_bash():
                                   gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None)
         jobs = acc.write_config_jobs({"name": "cand"}, resolved, args, tmp / "configs" / "cand")
         assert len(jobs) == 2
+        for seed in (0, 1):                                      # one runner per seed; seeds are the outer loop
+            runner = acc.yaml.safe_load((tmp / "configs" / "cand" / f"runner.seed_{seed}.yaml").read_text())
+            assert runner["experiment_settings"] == {"seeds": [seed], "skip_existing": False}
+        text = jobs["cand/s0"].read_text()
+        assert text.index("runner.seed_0.yaml") < text.index("=== score seed 0") < text.index("runner.seed_1.yaml")
         for script in jobs.values():
             text = script.read_text()
             assert "ulimit -c 0" in text and " pending " in text
