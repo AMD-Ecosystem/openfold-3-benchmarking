@@ -2108,6 +2108,7 @@ def main() -> int:
     if args.cmd == "pending":
         return pending(args)
 
+    args.out_dir = args.out_dir.resolve()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.bundle = args.bundle.resolve()
     args.bench_repo = args.bench_repo.resolve()
