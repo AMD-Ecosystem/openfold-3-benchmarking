@@ -2056,7 +2056,7 @@ def main() -> int:
     r.add_argument("--reuse-existing", action="store_true",
                    help="Do not re-run configs that already have scored results in --out-dir "
                         "(e.g. to add candidates to an earlier run against the same baseline).")
-    r.add_argument("--strict", action="store_true", help="Exit 1 if the overall verdict is FAIL.")
+    r.add_argument("--strict", action="store_true", help="Exit 1 unless the overall verdict is PASS (also on INCONCLUSIVE or INCOMPLETE).")
 
     c = sub.add_parser("calibrate", help="Derive per-category thresholds from runs of harmless changes.")
     c.add_argument("--out-dir", required=True, type=Path,
