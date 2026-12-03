@@ -124,8 +124,9 @@ seeds: 5,6,7,8,9                  # override --seeds (rarely needed; compare con
 runner_overrides: {...}           # merged into the bundle's runner.yaml
 ```
 
-Each job records which `openfold3` package it imported, its commit, and any
-uncommitted changes, in `configs/<name>/provenance.txt`. Check it if results look
+Each job records which `openfold3` package it imported, its commit, and its
+changed and untracked files in `configs/<name>/provenance.txt`, and the full
+uncommitted diff in `configs/<name>/provenance.diff`. Check them if results look
 surprising.
 
 ## Output

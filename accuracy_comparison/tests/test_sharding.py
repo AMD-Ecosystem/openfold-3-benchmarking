@@ -22,6 +22,7 @@ Run with either:
 """
 
 import json
+import os
 import random
 import sys
 import tempfile
@@ -148,6 +149,43 @@ def test_job_script_is_valid_bash():
             # The exact marker failure_reasons() parses: '--- <category>: <target> alone ---'
             assert any(f'echo "--- {cat}: $name alone ---"' in text for cat in ("monomer_protein", "interface_protein_protein"))
             assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
+
+
+def test_provenance_records_the_full_uncommitted_diff():
+    import argparse
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        repo = tmp / "of3"
+        (repo / "openfold3").mkdir(parents=True)
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        n_files = 25
+        for i in range(n_files):
+            (repo / "openfold3" / f"m{i}.py").write_text("x = 0\n")
+        (repo / "openfold3" / "__init__.py").write_text("")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "x"], check=True)
+        for i in range(n_files):
+            (repo / "openfold3" / f"m{i}.py").write_text("x = 1\n")
+        (repo / "openfold3" / "new.py").write_text("")
+
+        resolved = fake_resolved(tmp, {"monomer_rna": 1})
+        resolved["runner"] = {"experiment_settings": {}}
+        args = argparse.Namespace(seed_list=[0], samples=1, checkpoint="/ckpt.pt", of3_env="of3",
+                                  shards=1, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
+                                  conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
+                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None)
+        config_dir = tmp / "configs" / "cand"
+        text = acc.write_config_jobs({"name": "cand"}, resolved, args, config_dir)["cand"].read_text()
+        lines = text.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("python3 -c 'import openfold3"))
+        end = next(i for i, line in enumerate(lines) if "provenance.diff) | tee" in line)
+        subprocess.run(["bash", "-c", "\n".join(lines[start:end + 1])], check=True, capture_output=True,
+                       env={**os.environ, "PYTHONPATH": str(repo)})
+        provenance = (config_dir / "provenance.txt").read_text()
+        assert provenance.count("OF3_DIRTY  M ") == n_files and "OF3_DIRTY ?? openfold3/new.py" in provenance
+        assert (config_dir / "provenance.diff").read_text().count("+x = 1") == n_files
 
 
 def test_failed_fetch_stops_a_branch_checkout():

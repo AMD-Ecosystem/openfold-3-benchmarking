@@ -431,13 +431,15 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
             f"conda activate {env}",
             exports,
             "ulimit -c 0   # no core dumps (a crashing run writes several GB each)",
-            "# Record exactly which OpenFold3 code this config imports.",
+            "# Record exactly which OpenFold3 code this config imports: commit, changed and",
+            "# untracked files, and the full uncommitted diff (provenance.diff).",
             f"python3 -c 'import openfold3, os; print(\"OF3_IMPORTED_FROM\", os.path.dirname(openfold3.__file__))' "
             f"| tee {work}/provenance.txt",
-            f"(cd \"$(python3 -c 'import openfold3, os; print(os.path.dirname(openfold3.__file__))')\" && "
-            f"echo OF3_COMMIT $(git rev-parse HEAD 2>/dev/null || echo unknown) "
-            f"&& git status --porcelain 2>/dev/null | head -20 | sed 's/^/OF3_DIRTY /') | tee -a {work}/provenance.txt",
-            *([f"cp {work}/provenance.txt {config_dir}/provenance.txt"] if sharded else []),
+            f"(cd \"$(python3 -c 'import openfold3, os; print(os.path.dirname(openfold3.__file__))')\" || exit; "
+            f"echo OF3_COMMIT $(git rev-parse HEAD 2>/dev/null || echo unknown); "
+            f"git status --porcelain 2>/dev/null | sed 's/^/OF3_DIRTY /'; "
+            f"git diff HEAD 2>/dev/null > {work}/provenance.diff) | tee -a {work}/provenance.txt",
+            *([f"cp {work}/provenance.txt {work}/provenance.diff {config_dir}/"] if sharded else []),
             f"rm -f {work}/unpredicted.txt   # rewritten below for targets that still fail",
             'FAILED=""',
             *predict_lines,
