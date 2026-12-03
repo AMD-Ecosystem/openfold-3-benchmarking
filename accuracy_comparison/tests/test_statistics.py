@@ -430,6 +430,20 @@ def test_failure_reasons_oom_kill_sharded_and_per_category():
     assert r[("monomer_rna", "7ABC")] == "out of memory"
 
 
+def test_collated_rows_without_an_interface_are_dropped():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "collated.csv"
+        # collate_ppi.py's row for a structure in which no interface could be mapped
+        path.write_text("pdbid,seed_number,sample_number,ref_interface,dockq\n"
+                        "8abc,0,1,AB,0.7\n"
+                        "8abc,0,2,AB,0.8\n"
+                        "8def,0,1,,\n")
+        df, _, _ = acc.load_collated(path, CATEGORY)
+    assert list(df["unit"]) == ["8ABC:AB", "8ABC:AB"]
+    kept = acc.restrict_to_interfaces({CATEGORY: (df, METRIC, [])}, {CATEGORY: {"8ABC:AB", "8DEF:AB"}})
+    assert len(kept[CATEGORY][0]) == 2
+
+
 def test_small_sample_interval_is_widened():
     """3 targets with changes -0.1, 0, +0.1: a raw percentile bound cannot pass -0.1; the t-scaled one does."""
     ep = acc.clustered_endpoint({"1A:AB": [-0.1], "2B:AB": [0.0], "3C:AB": [0.1]}, 0.05, n_boot=NB)

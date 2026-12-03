@@ -643,6 +643,9 @@ def load_collated(path: Path, category: str):
     # "unit" = what a distribution is computed over: the target for per-structure
     # metrics, the target+interface (or ligand) for interface metrics.
     if "ref_interface" in d.columns and primary in ("dockq", "lddt_pli"):
+        # collate_ppi.py writes a row without an interface for a structure in which no
+        # interface could be mapped; it has no interface metrics.
+        d = d[d["ref_interface"].notna()].copy()
         d["unit"] = d["target"] + ":" + d["ref_interface"].astype(str)
     else:
         d["unit"] = d["target"]
