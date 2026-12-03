@@ -150,6 +150,33 @@ def test_job_script_is_valid_bash():
             assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
 
 
+def test_failed_fetch_stops_a_branch_checkout():
+    import argparse
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        repo = tmp / "of3"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+        (repo / "f").write_text("x")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "x"], check=True)
+        subprocess.run([*git, "remote", "add", "origin", str(tmp / "unreachable")], check=True)
+        commit = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        args = argparse.Namespace(of3_repo=str(repo), out_dir=tmp / "out")
+
+        cfg = {"name": "branch", "git_ref": "main"}
+        try:
+            acc.prepare_checkout(cfg, args)
+            raise AssertionError("a failed fetch must stop a checkout of a branch")
+        except SystemExit as e:
+            assert "fetch" in str(e)
+        cfg = {"name": "sha", "git_ref": commit[:12]}            # present locally: no fetch needed
+        acc.prepare_checkout(cfg, args)
+        assert cfg["resolved_commit"] == commit
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):

@@ -265,6 +265,15 @@ def resolve_bundle(bundle: Path, targets: str, seeds: list[int], out_dir: Path,
 # Job per config: inference for every category, then scoring
 # ---------------------------------------------------------------------------
 
+def is_local_commit_id(repo: Path, ref: str) -> bool:
+    """Whether ref is a (possibly abbreviated) commit ID of a commit present in repo."""
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", ref):
+        return False
+    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip().startswith(ref.lower())
+
+
 def prepare_checkout(cfg: dict, args) -> None:
     """For configs with git_ref: create a worktree of --of3-repo at that ref."""
     ref = cfg.get("git_ref")
@@ -276,7 +285,12 @@ def prepare_checkout(cfg: dict, args) -> None:
         raise SystemExit(f"Config '{cfg['name']}' has git_ref; pass --of3-repo (an OpenFold3 git clone).")
     repo = Path(args.of3_repo).resolve()
     dest = (args.out_dir / "checkouts" / cfg["name"]).resolve()
-    subprocess.run(["git", "-C", str(repo), "fetch", "--quiet", "--all"], check=False)
+    # A ref other than a commit ID the clone already has (e.g. origin/<branch>) may
+    # be stale, so a failed fetch is an error rather than a silent use of the old ref.
+    if not is_local_commit_id(repo, ref):
+        if subprocess.run(["git", "-C", str(repo), "fetch", "--quiet", "--all"]).returncode:
+            raise SystemExit(f"Config '{cfg['name']}': 'git fetch --all' failed in {repo}, so '{ref}' may be "
+                             "out of date. Fix the remotes, or use a commit ID the clone already has.")
     if dest.exists():
         subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", "--detach", ref], check=True)
     else:
