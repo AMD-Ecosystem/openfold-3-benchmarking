@@ -66,6 +66,8 @@ Config file (YAML), one per code version:
     - package: some_kernels        # import name, recorded in provenance.txt
       repo: /path/to/clone         # checked out at git_ref under <out-dir>/checkouts/,
       git_ref: abc1234             # or instead: path: /path/to/checkout
+  matmul_noise: {ulp: 10}          # optional harmless change: noise on matrix products
+                                   # (matmul_noise/matmul_noise.py; also seed, ops)
 
 --baseline is the reference code version; each --candidate (repeatable) is compared to it.
 --reference-collated additionally compares every config against a published
@@ -330,6 +332,21 @@ def prepare_checkout(cfg: dict, args) -> None:
 
 PROVENANCE_ENV = ["PYTHONPATH", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"]
 
+# See matmul_noise/matmul_noise.py.
+MATMUL_NOISE_DIR = Path(__file__).resolve().parent / "matmul_noise"
+
+
+def matmul_noise_env(cfg: dict, config_dir: Path) -> dict[str, str]:
+    """Environment for a config's `matmul_noise: {ulp, seed, ops}` (seed 0 and ops 'matmul' by default)."""
+    noise = cfg["matmul_noise"]
+    unknown = set(noise) - {"ulp", "seed", "ops"}
+    if unknown or "ulp" not in noise:
+        raise SystemExit(f"Config '{cfg['name']}': matmul_noise needs 'ulp' and accepts 'seed', 'ops'; "
+                         f"got {sorted(noise)}")
+    return {"OF3_MATMUL_NOISE_ULP": str(noise["ulp"]), "OF3_MATMUL_NOISE_SEED": str(noise.get("seed", 0)),
+            "OF3_MATMUL_NOISE_OPS": str(noise.get("ops", "matmul")),
+            "OF3_MATMUL_NOISE_REPORT": str(config_dir / "matmul_noise_report")}
+
 _VERSIONS_PY = """\
 import platform, torch
 print("PYTHON", platform.python_version())
@@ -453,11 +470,15 @@ def write_config_jobs(cfg: dict, resolved: dict, args, config_dir: Path) -> dict
         seed_runners[seed] = config_dir / f"runner.seed_{seed}.yaml"
         seed_runners[seed].write_text(yaml.safe_dump(
             deep_merge(runner, {"experiment_settings": {"seeds": [seed]}}), sort_keys=False))
+    if cfg.get("matmul_noise"):
+        cfg["env"] = {**(cfg.get("env") or {}), **matmul_noise_env(cfg, config_dir)}
     (config_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
 
     ckpt = cfg.get("checkpoint") or args.checkpoint
     env = cfg.get("conda_env") or args.of3_env
     exports = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in (cfg.get("env") or {}).items())
+    if cfg.get("matmul_noise"):
+        exports += f"export PYTHONPATH={shlex.quote(str(MATMUL_NOISE_DIR))}${{PYTHONPATH:+:$PYTHONPATH}}\n"
     extras = cfg.get("extra_checkouts") or []
     # Last export ends up first on PYTHONPATH: the OF3 checkout, then extra checkouts in order.
     for path in [x["path"] for x in reversed(extras)] + ([cfg["pythonpath"]] if cfg.get("pythonpath") else []):

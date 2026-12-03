@@ -237,6 +237,30 @@ def test_failed_fetch_stops_a_branch_checkout():
         assert cfg["resolved_commit"] == commit
 
 
+def test_matmul_noise_config_sets_env_and_pythonpath():
+    import argparse
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        resolved = fake_resolved(tmp, {"monomer_protein": 2})
+        resolved["runner"] = {"experiment_settings": {}}
+        args = argparse.Namespace(seed_list=[0], samples=1, checkpoint="/ckpt.pt", of3_env="of3",
+                                  shards=1, reuse_existing=False, bundle="/bundle", bench_repo="/bench",
+                                  conda_sh="/conda.sh", ost_env="ost", workers=4, account=None, partition=None,
+                                  gres="gpu:1", time="01:00:00", sbatch_extra=[], module=None)
+        cfg = {"name": "noise", "matmul_noise": {"ulp": 10, "seed": 3}}
+        text = next(iter(acc.write_config_jobs(cfg, resolved, args, tmp / "configs" / "noise").values())).read_text()
+        recorded = acc.yaml.safe_load((tmp / "configs" / "noise" / "config.yaml").read_text())
+        assert recorded["env"]["OF3_MATMUL_NOISE_ULP"] == "10" and recorded["env"]["OF3_MATMUL_NOISE_SEED"] == "3"
+        assert "export OF3_MATMUL_NOISE_ULP=10" in text
+        assert f"export PYTHONPATH={acc.MATMUL_NOISE_DIR}" in text
+        try:
+            acc.write_config_jobs({"name": "bad", "matmul_noise": {"eps": 1}}, resolved, args, tmp / "bad")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("matmul_noise without ulp accepted")
+
+
 def test_extra_checkouts_go_on_pythonpath_and_into_provenance():
     import argparse
     import subprocess

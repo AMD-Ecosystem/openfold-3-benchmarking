@@ -323,6 +323,19 @@ will run with: `run_openfold predict`'s default "high". A calibration with
 `hipblaslt.yml` at "high" applies to gfx950 only: on gfx942, "high" may use
 reduced precision in hipBLASLt (not measured).
 
+A third, adjustable harmless change: `matmul_noise: {ulp: N}` in a config
+multiplies the output of every matrix product PyTorch dispatches (mm, bmm,
+addmm, baddbmm, linear, matmul, einsum, scaled-dot-product attention) by
+(1 + N u z), with u the unit roundoff of the output dtype and z standard
+normal from a separate seeded generator (`seed`, default 0), so the model's
+own random draws are unchanged. It is loaded through
+`matmul_noise/sitecustomize.py` (no OpenFold3 change) and recorded in the
+config's env and in `configs/<name>/matmul_noise_report.<pid>.json` (calls
+perturbed per op). Products inside custom Triton/HIP kernels are not
+perturbed, only the products PyTorch runs. N = 1 moves the trunk by about as
+much as `hipblaslt.yml`; the movement grows roughly in proportion to N, so
+1, 10 and 100 give a dose-response.
+
 ```bash
 python3 of3_accuracy_comparison.py run --baseline configs/baseline.yml --candidate configs/harmless_bf16.yml \
   --out-dir runs/calibration ...           # same other options as a normal run
