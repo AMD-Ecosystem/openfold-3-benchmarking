@@ -42,11 +42,13 @@ PLOT_CANDIDATE = "#f47230"  # categorical slot 2 (orange)
 PLOT_TEXT, PLOT_TEXT2, PLOT_GRID = "#191919", "#666666", "#e6e6e6"
 
 
-def make_plots(out_dir: Path, base_name: str, tables: dict, comparisons: list, threshold: float) -> None:
+def make_plots(out_dir: Path, base_name: str, tables: dict, comparisons: list, threshold: float,
+               png: bool = False) -> None:
     """
     plots/overview.png - per candidate, the category ratios vs the threshold.
     plots/<candidate>_vs_<baseline>.pdf - per category, every unit's score
-        distribution (all seeds x samples) for baseline and candidate side by side.
+        distribution (all seeds x samples) for baseline and candidate side by side;
+        with png, also each page as plots/<candidate>_vs_<baseline>_<category>.png.
     """
     plt.rcParams.update({
         "font.size": 9, "text.color": PLOT_TEXT, "axes.labelcolor": PLOT_TEXT2,
@@ -165,21 +167,24 @@ def make_plots(out_dir: Path, base_name: str, tables: dict, comparisons: list, t
                 ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0), frameon=False, fontsize=8)
                 fig.tight_layout()
                 pdf.savefig(fig, bbox_inches="tight")
+                if png:
+                    fig.savefig(plot_dir / f"{cand_name}_vs_{base_name}_{cat}.png", bbox_inches="tight")
                 plt.close(fig)
     print(f"[plots] wrote {plot_dir}")
 
 
-def make_pairplots(out_dir: Path, base_name: str, tables: dict, comparisons: list) -> None:
+def make_pairplots(out_dir: Path, base_name: str, tables: dict, comparisons: list, png: bool = False) -> None:
     """
     plots/pairplots_<candidate>_vs_<baseline>.pdf - seaborn pairplots of all
     available metrics, baseline vs candidate: one page per category (all targets
-    pooled), then one page per target/interface.
+    pooled), then one page per target/interface. With png, also each category's
+    pooled page as plots/pairplots_<candidate>_vs_<baseline>_<category>.png.
     """
     sns.set_theme(context="notebook", style="ticks")
     plot_dir = out_dir / "plots"
     plot_dir.mkdir(exist_ok=True)
 
-    def one_page(df, metrics, labels, title, pdf):
+    def one_page(df, metrics, labels, title, pdf, png_path=None):
         palette = {labels[0]: PLOT_BASELINE, labels[1]: PLOT_CANDIDATE}
         # Drop metrics that are entirely missing or constant (nothing to plot).
         cols = [m for m in metrics if df[m].notna().any() and df[m].nunique() > 1]
@@ -196,6 +201,8 @@ def make_pairplots(out_dir: Path, base_name: str, tables: dict, comparisons: lis
             g = sns.pairplot(df, diag_kind="hist", **kw)
         g.fig.suptitle(title, y=1.02)
         pdf.savefig(g.fig, bbox_inches="tight")
+        if png_path:
+            g.fig.savefig(png_path, bbox_inches="tight")
         plt.close(g.fig)
 
     for comp in [c for c in comparisons if c.get("gating", True)]:
@@ -212,7 +219,8 @@ def make_pairplots(out_dir: Path, base_name: str, tables: dict, comparisons: lis
                     parts.append(cand_df.assign(config=labels[1]))
                 df = pd.concat(parts, ignore_index=True)
                 cols = [c for c in cols if c in df.columns]
-                one_page(df, cols, labels, f"{cat.replace('_', ' ')} - all targets: {labels[1]} vs {labels[0]}", pdf)
+                one_page(df, cols, labels, f"{cat.replace('_', ' ')} - all targets: {labels[1]} vs {labels[0]}", pdf,
+                         plot_dir / f"pairplots_{cand_name}_vs_{base_name}_{cat}.png" if png else None)
                 unit_list = sorted(df["unit"].unique())
                 _r = comp["results"].get(cat)
                 if len(unit_list) > PLOT_MAX_UNITS and _r:
