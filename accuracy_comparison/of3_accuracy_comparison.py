@@ -484,7 +484,12 @@ def run_all_locally(jobs: dict[str, Path], gpus: list[str]) -> dict[str, int]:
             env = dict(os.environ)
             if gpu is not None:
                 env["CUDA_VISIBLE_DEVICES"] = gpu
-            log = open(script.parent / "job.local.out", "w")   # script.parent = config or shard folder
+            # Appended, so a re-run into the same out-dir keeps the earlier runs'
+            # failure reasons (failure_reasons reads the last block per target). The
+            # "=== " header ends the previous run's last block.
+            log = open(script.parent / "job.local.out", "a")   # script.parent = config or shard folder
+            log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} start {script} ===\n")
+            log.flush()
             proc = subprocess.Popen(["bash", str(script)], stdout=log, stderr=subprocess.STDOUT, env=env)
             running[proc] = gpu
             proc._of3_name = name
