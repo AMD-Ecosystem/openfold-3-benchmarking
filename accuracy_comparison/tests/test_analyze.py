@@ -109,6 +109,13 @@ def test_unscored_structures_count_against_the_candidate():
     assert succ["structures scored"]["lost"] == 9
 
 
+def test_category_where_nothing_was_scored_is_still_reported():
+    everything_failed = scores(unscored=tuple(TARGETS))
+    result, comp = outcomes(everything_failed, everything_failed)
+    assert result == {PP: "INCONCLUSIVE", MONO: "INCONCLUSIVE"}
+    assert comp["results"][PP].reason == "nothing to compare in this category"
+
+
 def test_category_file_sets_the_minimum_number_of_targets():
     strict = {**CATS, PP: dataclasses.replace(CATS[PP], min_targets=20)}
     result, comp = outcomes(scores(), scores(), strict)

@@ -207,13 +207,16 @@ def reference_arm(ref_dir: Path, label: str, categories: Categories, bundle: Pat
         hits = sorted((ref_dir / cat).glob("inference/*/collated.csv"))
         if not hits:
             continue
+        if len(hits) > 1:
+            raise SystemExit(f"[reference] several published results for {cat}: {hits}")
         listed: dict[str, set[str]] = {}
         for (c, query), pairs in listed_raw.items():
             if c == cat:
                 listed[query] = {unit_name(categories[cat], query, *p.split(",")) for p in pairs.split(";")}
         parts.append(from_collated(hits[0], categories[cat], None, listed))
-    scores = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["category"])
-    return arm_from_scores(label, scores, categories, predicted_known=False)
+    if not parts:
+        raise SystemExit(f"[reference] no <category>/inference/*/collated.csv under {ref_dir} for {sorted(wanted)}")
+    return arm_from_scores(label, pd.concat(parts, ignore_index=True), categories, predicted_known=False)
 
 
 def analyze(args) -> bool:

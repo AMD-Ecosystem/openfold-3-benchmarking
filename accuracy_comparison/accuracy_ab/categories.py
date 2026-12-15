@@ -27,6 +27,9 @@ OST_PP = "ost_protein_protein"   # run_ost.py mode protein_protein
 OST_PL = "ost_protein_ligand"    # run_ost.py mode protein_ligand
 DOCKQ = "dockq_nucleic"          # foldbench_dockq/run_DockQ.py
 SCORERS = (OST_PP, OST_PL, DOCKQ)
+# Primary metrics each scorer supports. The statistics assume a higher-is-better score in
+# [0, 1]; dockq and lddt_pli are per interface (or ligand), lddt_score per structure.
+SCORER_PRIMARIES = {OST_PP: ("lddt_score", "dockq"), OST_PL: ("lddt_pli",), DOCKQ: ("dockq",)}
 
 DEFAULT_CATEGORY_FILE = Path(__file__).resolve().parent / "categories" / "foldbench.yml"
 
@@ -96,6 +99,9 @@ def _category(name: str, raw: dict, defaults: dict, path: Path) -> CategoryDef:
         raise ValueError(f"{where}: missing {sorted(missing)} (and no default)")
     if merged["scorer"] not in SCORERS:
         raise ValueError(f"{where}: scorer must be one of {SCORERS}, got {merged['scorer']!r}")
+    if merged["primary"] not in SCORER_PRIMARIES[merged["scorer"]]:
+        raise ValueError(f"{where}: primary metric of {merged['scorer']} must be one of "
+                         f"{SCORER_PRIMARIES[merged['scorer']]}, got {merged['primary']!r}")
     return CategoryDef(
         name=name, scorer=merged["scorer"], primary=merged["primary"], extra=tuple(merged.get("extra") or ()),
         success_rules=tuple(_rule(r, where) for r in merged.get("success") or ()),

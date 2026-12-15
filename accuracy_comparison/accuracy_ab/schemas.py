@@ -99,10 +99,14 @@ def _validate_record(r: PredictionRecord, where: str) -> None:
         raise ValueError(f"{where}: no reference_path ({r.key})")
 
 
-def write_manifest(records: list[PredictionRecord], path: Path) -> None:
+def _check_unique(records: list[PredictionRecord], where: str) -> None:
     keys = [(r.category, *r.key) for r in records]
     if len(set(keys)) != len(keys):
-        raise ValueError(f"duplicate (category, target, seed, sample) in manifest for {path}")
+        raise ValueError(f"{where}: duplicate (category, target, seed, sample) in manifest")
+
+
+def write_manifest(records: list[PredictionRecord], path: Path) -> None:
+    _check_unique(records, str(path))
     for r in records:
         _validate_record(r, str(path))
     with open(path, "w", newline="") as f:
@@ -128,6 +132,7 @@ def read_manifest(path: Path) -> list[PredictionRecord]:
             r = PredictionRecord(**{**row, "seed": int(row["seed"]), "sample": int(row["sample"])})
             _validate_record(r, f"{path}:{i}")
             records.append(r)
+    _check_unique(records, str(path))
     return records
 
 
@@ -163,6 +168,13 @@ def validate_score_table(df: pd.DataFrame, where: str) -> pd.DataFrame:
     dup = df[~fail].duplicated(subset=SCORE_KEY)
     if dup.any():
         raise ValueError(f"{where}: duplicate scores, e.g. {df[~fail][dup].iloc[0].to_dict()}")
+    # One outcome per structure: scored (metric rows), or a single failure row.
+    structure = ["category", "target", "seed", "sample"]
+    n_outcomes = df.groupby(structure)["failure_stage"].nunique()
+    n_failures = df[fail].groupby(structure).size().reindex(n_outcomes.index, fill_value=0)
+    bad = (n_outcomes > 1) | (n_failures > 1)
+    if bad.any():
+        raise ValueError(f"{where}: a structure has more than one outcome, e.g. {bad[bad].index[0]}")
     return df
 
 

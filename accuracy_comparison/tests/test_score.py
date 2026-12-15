@@ -129,9 +129,9 @@ def test_collate_reads_scorer_outputs_into_the_score_table():
         unpredicted = PredictionRecord(NA, "8PE3", 0, 2, "", "", failure="out of memory")
         write_output(tmp, pp, OST_PP_OUT)
         write_output(tmp, pp_fail, {"status": "FAILURE"})
-        write_output(tmp, pl, {"status": "SUCCESS",
-                               "lddt_pli": {"assigned_scores": [{"reference_ligand": "F.1.", "score": 0.8}]},
-                               "rmsd": {"assigned_scores": [{"reference_ligand": "F.1.", "score": 1.2}]}})
+        lig = {"reference_ligand": "F.1.", "model_ligand": "G.1."}
+        write_output(tmp, pl, {"status": "SUCCESS", "lddt_pli": {"assigned_scores": [{**lig, "score": 0.8}]},
+                               "rmsd": {"assigned_scores": [{**lig, "score": 1.2}]}})
         write_output(tmp, na, {"best_result": {"AB": {"DockQ": 0.7, "F1": 0.6, "iRMSD": 1.1, "LRMSD": 2.2}}})
         t = score.collate([pp, pp_fail, pp_missing, pl, na, unpredicted], CATS, tmp / "work")
     ok = t[t["failure_stage"] == ""].set_index(["unit", "sample", "metric"])["value"]
@@ -145,6 +145,44 @@ def test_collate_reads_scorer_outputs_into_the_score_table():
     assert failures == {("8Q70", 2): (SCORE, "OpenStructure status FAILURE"),
                         ("8Q70", 3): (SCORE, "no scorer output (see logs)"),
                         ("8PE3", 2): (PREDICT, "out of memory")}
+
+
+def test_collate_checks_ligand_assignments_and_unreadable_outputs():
+    def ligands(*entries):
+        scores = [{"reference_ligand": ref, "model_ligand": mdl, "score": 0.5} for ref, mdl in entries]
+        return {"status": "SUCCESS", "lddt_pli": {"assigned_scores": scores}, "rmsd": {"assigned_scores": scores}}
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        unmapped, twice, broken = (record(tmp, PL, t) for t in ("1AAA", "2BBB", "3CCC"))
+        write_output(tmp, unmapped, ligands(("F.1.", None)))
+        t = score.collate([unmapped], CATS, tmp / "work")
+        assert t["failure_reason"].tolist() == ["rmsd-lddt chain mapping"]
+        write_output(tmp, twice, ligands(("F.1.", "G.1."), ("F.1.", "H.1.")))
+        with pytest.raises(ValueError, match="assigned twice"):
+            score.collate([twice], CATS, tmp / "work")
+        out = score._Layout(tmp / "work", CATS[PL]).output(broken)
+        out.write_text('{"status": "SUCC')
+        with pytest.raises(ValueError, match="unreadable scorer output"):
+            score.collate([broken], CATS, tmp / "work")
+
+
+def test_scoring_directory_must_not_look_like_boltz_output():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        settings = score.ScoreSettings(Path("/bench"), EnvHook(), EnvHook(), 1)
+        with pytest.raises(ValueError, match="boltz"):
+            score.run_scorers([record(tmp, PP, "8Q70")], CATS, tmp / "boltz-vs-of3", settings)
+
+
+def test_from_collated_without_any_mapped_interface_records_failures():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        pd.DataFrame({"pdbid": ["8V3Q"], "seed_number": [0], "sample_number": [1], "ref_interface": [None],
+                      "dockq": [None], "lddt_score": [0.8]}).to_csv(tmp / "pp.csv", index=False)
+        r = record(tmp, PP, "8V3Q", interfaces="A,B")
+        t = score.from_collated(tmp / "pp.csv", CATS[PP], [r])
+    assert t[["failure_stage", "failure_reason"]].values.tolist() == [[SCORE, "not in collated results"]]
 
 
 def test_monomer_categories_have_one_unit_per_structure():

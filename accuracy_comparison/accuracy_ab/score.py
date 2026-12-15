@@ -231,6 +231,12 @@ def run_scorers(records: list[PredictionRecord], categories: Categories, work_di
     are kept and not recomputed, so this can run repeatedly as predictions land, and
     shards (distinct tags) can share one work_dir.
     """
+    # Absolute: the scorers run in another working directory.
+    work_dir = work_dir.resolve()
+    if "boltz" in str(work_dir):
+        # run_ost.py parses seed and sample from Boltz's layout for any path containing "boltz".
+        raise ValueError(f"the scoring directory must not contain 'boltz' (run_ost.py reads such paths "
+                         f"as Boltz outputs): {work_dir}")
     for cat in sorted({r.category for r in records}):
         category = categories[cat]
         layout = _Layout(work_dir, category)
@@ -279,9 +285,15 @@ def parse_ost_ligands(r: PredictionRecord, category: CategoryDef, data: dict) ->
     """Rows from an OpenStructure compare-ligand-structures output, as collate_pli.py reads it."""
     if data["status"] != "SUCCESS":
         return f"OpenStructure status {data['status']}"
-    lddt_pli = {e["reference_ligand"]: e["score"] for e in data["lddt_pli"]["assigned_scores"]}
-    rmsd = {e["reference_ligand"]: e["score"] for e in data["rmsd"]["assigned_scores"]}
-    if set(rmsd) - set(lddt_pli):
+    lddt_entries, rmsd_entries = data["lddt_pli"]["assigned_scores"], data["rmsd"]["assigned_scores"]
+    for entries in (lddt_entries, rmsd_entries):
+        refs = [e["reference_ligand"] for e in entries]
+        if len(set(refs)) != len(refs):
+            raise ValueError(f"{r.category} {r.key}: a reference ligand is assigned twice: {refs}")
+    lddt_pli = {e["reference_ligand"]: e["score"] for e in lddt_entries}
+    rmsd = {e["reference_ligand"]: e["score"] for e in rmsd_entries}
+    unmapped = any(e.get("model_ligand") is None for e in [*lddt_entries, *rmsd_entries])
+    if set(rmsd) - set(lddt_pli) or unmapped:
         return "rmsd-lddt chain mapping"   # collate_pli.py drops these structures
     rows = []
     for ref_ligand, value in rmsd.items():
@@ -322,7 +334,12 @@ def collate(records: list[PredictionRecord], categories: Categories, work_dir: P
         if not out.exists():
             rows.append(failure_row(r.category, r.target, r.seed, r.sample, SCORE, "no scorer output (see logs)"))
             continue
-        parsed = _PARSERS[category.scorer](r, category, json.loads(out.read_text()))
+        try:
+            data = json.loads(out.read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(f"unreadable scorer output {out} (e.g. a scorer killed while writing it; "
+                             "delete it to score the structure again)") from e
+        parsed = _PARSERS[category.scorer](r, category, data)
         if isinstance(parsed, str):
             rows.append(failure_row(r.category, r.target, r.seed, r.sample, SCORE, parsed))
             continue
@@ -369,8 +386,11 @@ def from_collated(path: Path, category: CategoryDef, records: list[PredictionRec
     scored from), structures in neither are added as failures. listed: interface units
     to keep per target (default: from the records' interfaces).
     """
-    d = pd.read_csv(path).rename(columns={"seed_number": "seed", "sample_number": "sample"})
-    d["target"] = d["pdbid"].astype(str)
+    d = pd.read_csv(path, dtype={"pdbid": str, "ref_interface": str})
+    d = d.rename(columns={"seed_number": "seed", "sample_number": "sample"})
+    if d["pdbid"].isna().any():
+        raise ValueError(f"{path}: rows without a pdbid (or a target named like a missing value, e.g. 'NA')")
+    d["target"] = d["pdbid"]
     if listed is None and records is not None:
         listed = {}
         for r in records:
@@ -389,7 +409,9 @@ def from_collated(path: Path, category: CategoryDef, records: list[PredictionRec
         else:
             d["unit"] = [unit_name(category, t, *split_chain_pair(x)) for t, x in zip(d["target"], refs)]
         if listed:
-            d = d[[u in listed.get(t, {u}) for t, u in zip(d["target"], d["unit"])]]
+            # A boolean Series: with an empty list pandas would select no columns instead of no rows.
+            keep = [u in listed.get(t, {u}) for t, u in zip(d["target"], d["unit"])]
+            d = d[pd.Series(keep, index=d.index, dtype=bool)]
     else:
         d["unit"] = d["target"]
         d = d.drop_duplicates(subset=["target", "seed", "sample"])

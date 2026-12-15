@@ -326,13 +326,14 @@ def analyze_arms(baseline: Arm, candidates: list[Arm], categories: Categories,
                  expected_targets: dict[str, int] | None = None) -> list[dict]:
     """
     One comparison per candidate against the baseline, every category that either arm
-    scored or that expected_targets lists ({category: number of targets expected}).
+    has structures in (scored or not) or that expected_targets lists ({category:
+    number of targets expected}).
     Returns [{"candidate", "baseline", "results": {category: CategoryResult}, "gating"}].
     """
     comparisons = []
     for cand in candidates:
-        cats = sorted(set(baseline.tables) | set(cand.tables)
-                      | {c for c in (expected_targets or {}) if c in categories})
+        cats = sorted(set(baseline.tables) | set(cand.tables) | set(baseline.predicted or {})
+                      | set(cand.predicted or {}) | {c for c in (expected_targets or {}) if c in categories})
         res = {cat: compare_category(baseline, cand, categories[cat], expected_targets) for cat in cats}
         comparisons.append({"candidate": cand.name, "baseline": baseline.name, "results": res, "gating": True})
     return comparisons

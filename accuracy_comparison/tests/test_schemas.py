@@ -94,6 +94,24 @@ def test_score_table_rejects_bad_rows():
         failure_row("c", "T", 0, 1, "collate", "x")
 
 
+def test_score_table_allows_one_outcome_per_structure():
+    scored = metric_row("c", "T", "T", 0, 1, "lddt_score", 0.5)
+    for rows in ([scored, failure_row("c", "T", 0, 1, PREDICT, "oom")],
+                 [failure_row("c", "T", 0, 1, PREDICT, "oom"), failure_row("c", "T", 0, 1, "score", "x")]):
+        with tempfile.TemporaryDirectory() as d, pytest.raises(ValueError, match="more than one outcome"):
+            write_score_table(pd.DataFrame(rows, columns=SCORE_COLUMNS), Path(d) / "s.csv")
+
+
+def test_read_manifest_rejects_duplicates():
+    r = PredictionRecord("c", "T", 0, 1, "/m.cif", "/r.cif")
+    with tempfile.TemporaryDirectory() as d:
+        write_manifest([r], Path(d) / "m.csv")
+        text = (Path(d) / "m.csv").read_text()
+        (Path(d) / "m.csv").write_text(text + text.splitlines()[1] + "\n")
+        with pytest.raises(ValueError, match="duplicate"):
+            read_manifest(Path(d) / "m.csv")
+
+
 def test_default_categories_match_the_former_constants():
     c = cats.load_categories()
     assert {n: (x.scorer, x.primary, list(x.extra), x.equivalence_margin) for n, x in c.items()} == {
@@ -140,6 +158,10 @@ def test_category_file_rejects_unknown_keys_and_scorers():
         path.write_text("version: 1\ndefaults: {ratio_threshold: 0.25, success_margin: 0.05, min_targets: 10}\n"
                         "categories:\n  x: {scorer: tm_align, primary: lddt_score, equivalence_margin: 0.02}\n")
         with pytest.raises(ValueError, match="scorer must be"):
+            cats.load_categories(path)
+        path.write_text("version: 1\ndefaults: {ratio_threshold: 0.25, success_margin: 0.05, min_targets: 10}\n"
+                        "categories:\n  x: {scorer: ost_protein_protein, primary: irmsd, equivalence_margin: 0.5}\n")
+        with pytest.raises(ValueError, match="primary metric"):
             cats.load_categories(path)
 
 
